@@ -303,6 +303,33 @@ class TokenFileRefresher:
 
 
 @contextlib.contextmanager
+def identity_token_file(
+    audience: str,
+    *,
+    provider_id: str,
+    name: str,
+    refresh_seconds: float = DEFAULT_REFRESH_INTERVAL,
+    token_file: Path | None = None,
+) -> Iterator[Path]:
+    """Keep a file holding a fresh Google identity token for ``audience``.
+
+    Yields the file's path. The first token is written before this yields, so a
+    metadata-server failure surfaces here. A background thread rewrites the file
+    every ``refresh_seconds`` until the context exits. ``token_file`` defaults to a
+    private temporary path.
+    """
+    token_file = token_file or _default_token_path(provider_id)
+    refresher = TokenFileRefresher(
+        token_file, refresh_seconds, audience, provider_id, name
+    )
+    refresher.start()
+    try:
+        yield token_file
+    finally:
+        refresher.stop()
+
+
+@contextlib.contextmanager
 def configure(config: WifSettings) -> Iterator[None]:
     """Wire up WIF auth for ``config``'s provider client when the deploy enables it.
 
@@ -331,13 +358,14 @@ def configure(config: WifSettings) -> Iterator[None]:
             config.name,
         )
 
-    token_file = config.identity_token_file or _default_token_path(config.provider_id)
     interval = config.identity_token_refresh_seconds
-    refresher = TokenFileRefresher(
-        token_file, interval, config.audience, config.provider_id, config.name
-    )
-    refresher.start()
-    try:
+    with identity_token_file(
+        config.audience,
+        provider_id=config.provider_id,
+        name=config.name,
+        refresh_seconds=interval,
+        token_file=config.identity_token_file,
+    ) as token_file:
         if not config.identity_token_file:
             os.environ[config.token_file_env] = str(token_file)
             config.identity_token_file = token_file
@@ -355,5 +383,3 @@ def configure(config: WifSettings) -> Iterator[None]:
             interval,
         )
         yield
-    finally:
-        refresher.stop()
