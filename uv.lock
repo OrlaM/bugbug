@@ -16,6 +16,7 @@ members = [
     "bugbug-http-service",
     "bugbug-mcp",
     "bugzilla-client",
+    "github-proxy",
     "hackbot-agent-autowebcompat-diagnosis",
     "hackbot-agent-autowebcompat-etp",
     "hackbot-agent-autowebcompat-intervention",
@@ -1866,6 +1867,41 @@ sdist = { url = "https://files.pythonhosted.org/packages/a9/f4/eb56d0dbfd68ae70e
 wheels = [
     { url = "https://files.pythonhosted.org/packages/22/70/037e1fed8c40b185c8769e137c3be2ab3c19766471462514cd09d0eb022e/fxpoppet-0.4.1-py3-none-any.whl", hash = "sha256:f8d75e5a3b128aa7e78f6a93c2c60443f163694607027809c1acb279c754aaef", size = 49288, upload-time = "2025-11-19T21:58:39.789Z" },
 ]
+
+[[package]]
+name = "github-proxy"
+source = { editable = "services/github-proxy" }
+dependencies = [
+    { name = "cryptography" },
+    { name = "fastapi" },
+    { name = "graphql-core" },
+    { name = "httpx" },
+    { name = "pydantic" },
+    { name = "pydantic-settings" },
+    { name = "pyjwt", extra = ["crypto"] },
+    { name = "uvicorn", extra = ["standard"] },
+]
+
+[package.optional-dependencies]
+dev = [
+    { name = "pytest" },
+    { name = "pytest-asyncio" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "cryptography", specifier = ">=42.0.0" },
+    { name = "fastapi", specifier = ">=0.109.0" },
+    { name = "graphql-core", specifier = ">=3.2.0" },
+    { name = "httpx", specifier = ">=0.26.0" },
+    { name = "pydantic", specifier = ">=2.13.0" },
+    { name = "pydantic-settings", specifier = ">=2.13.0" },
+    { name = "pyjwt", extras = ["crypto"], specifier = ">=2.8.0" },
+    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0.0" },
+    { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23.0" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.27.0" },
+]
+provides-extras = ["dev"]
 
 [[package]]
 name = "githubkit"
