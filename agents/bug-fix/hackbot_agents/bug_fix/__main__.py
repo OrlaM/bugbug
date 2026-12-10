@@ -1,8 +1,19 @@
+import contextlib
+import logging
+from collections.abc import Iterator
+from typing import cast
+from urllib.parse import urlsplit
+
+from claude_agent_sdk import McpServerConfig
 from hackbot_runtime import HackbotContext, checkout_revision, run_async
+from hackbot_runtime.mcp_auth import google_id_token_mcp_server
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .agent import BugFixResult, run_bug_fix
+from .config import GITHUB_MCP_SERVER_NAME
+
+log = logging.getLogger("hackbot_agents.bug_fix")
 
 
 class AgentInputs(BaseSettings):
@@ -14,6 +25,12 @@ class AgentInputs(BaseSettings):
     model: str | None = None
     max_turns: int | None = None
     effort: str | None = None
+    # The shared GitHub MCP service's MCP endpoint. Unset (locally, and in deploys
+    # that predate the service) means the agent gets no GitHub tools.
+    github_mcp_url: str | None = None
+    # The identity token audience, when the service expects something other than
+    # its own URL (the default, derived from github_mcp_url).
+    github_mcp_audience: str | None = None
 
     model_config = SettingsConfigDict(extra="ignore")
 
@@ -55,6 +72,30 @@ class AgentInputs(BaseSettings):
         return self
 
 
+@contextlib.contextmanager
+def github_mcp_server(inputs: AgentInputs) -> Iterator[McpServerConfig | None]:
+    """Yield the GitHub MCP server config, or None when the service isn't set.
+
+    Over HTTPS (the deployed Cloud Run service) every request carries a Google
+    identity token, kept fresh until the context exits. Over plain HTTP (local
+    compose) it carries no token, so one is never sent unencrypted.
+    """
+    url = inputs.github_mcp_url
+    if not url:
+        yield None
+        return
+    if urlsplit(url).scheme != "https":
+        log.info("GitHub MCP at %s: plain HTTP, so no identity token", url)
+        yield {"type": "http", "url": url}
+        return
+    with google_id_token_mcp_server(
+        url, name=GITHUB_MCP_SERVER_NAME, audience=inputs.github_mcp_audience
+    ) as server:
+        # headersHelper is a Claude Code field the SDK's TypedDict doesn't
+        # declare. The SDK passes external server configs to the CLI as they are.
+        yield cast(McpServerConfig, server)
+
+
 async def main(ctx: HackbotContext) -> BugFixResult:
     inputs = AgentInputs()
 
@@ -63,28 +104,30 @@ async def main(ctx: HackbotContext) -> BugFixResult:
     else:
         await ctx.prepare_repo()
 
-    return await run_bug_fix(
-        bugzilla_mcp_server={
-            "type": "http",
-            "url": inputs.bugzilla_mcp_url,
-        },
-        phabricator_mcp_server={
-            "type": "http",
-            "url": inputs.phabricator_mcp_url,
-        },
-        source_repo=ctx.repo_path,
-        fx_ctx=ctx.firefox,
-        bug=inputs.bug_id,
-        revision_id=inputs.revision_id,
-        comment=inputs.comment,
-        bugzilla_needinfo_flag_id=inputs.bugzilla_needinfo_flag_id,
-        model=inputs.model,
-        max_turns=inputs.max_turns,
-        effort=inputs.effort,
-        log=ctx.log_path,
-        verbose=True,
-        actions_recorder=ctx.actions,
-    )
+    with github_mcp_server(inputs) as github_server:
+        return await run_bug_fix(
+            bugzilla_mcp_server={
+                "type": "http",
+                "url": inputs.bugzilla_mcp_url,
+            },
+            phabricator_mcp_server={
+                "type": "http",
+                "url": inputs.phabricator_mcp_url,
+            },
+            github_mcp_server=github_server,
+            source_repo=ctx.repo_path,
+            fx_ctx=ctx.firefox,
+            bug=inputs.bug_id,
+            revision_id=inputs.revision_id,
+            comment=inputs.comment,
+            bugzilla_needinfo_flag_id=inputs.bugzilla_needinfo_flag_id,
+            model=inputs.model,
+            max_turns=inputs.max_turns,
+            effort=inputs.effort,
+            log=ctx.log_path,
+            verbose=True,
+            actions_recorder=ctx.actions,
+        )
 
 
 if __name__ == "__main__":

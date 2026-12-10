@@ -30,6 +30,8 @@ from .config import (
     BUG_FIX_ACTIONS,
     BUGZILLA_READ_TOOLS,
     FIREFOX_TOOLS,
+    GITHUB_MCP_SERVER_NAME,
+    GITHUB_READ_TOOLS,
     PHABRICATOR_READ_TOOLS,
     SOURCE_WRITE_TOOLS,
 )
@@ -142,6 +144,7 @@ async def run_bug_fix(
     *,
     bugzilla_mcp_server: McpServerConfig,
     phabricator_mcp_server: McpServerConfig,
+    github_mcp_server: McpServerConfig | None = None,
     source_repo: Path,
     fx_ctx: FirefoxContext,
     bug: int,
@@ -157,6 +160,8 @@ async def run_bug_fix(
     actions_recorder: ActionsRecorder | None = None,
 ) -> BugFixResult:
     """Triage and fix a single Bugzilla bug with a claude-agent-sdk agent.
+
+    ``github_mcp_server`` adds the read-only GitHub tools when given.
 
     Returns a :class:`BugFixResult` on success; raises :class:`AgentError` if the
     agent ends in an error.
@@ -190,11 +195,19 @@ async def run_bug_fix(
 
     system_prompt = render_prompt("system.md", rules_dir=str(rules_dir.resolve()))
 
+    # The shared GitHub MCP service, when the deploy provides one.
+    github_servers: dict[str, McpServerConfig] = {}
+    github_tools: list[str] = []
+    if github_mcp_server is not None:
+        github_servers[GITHUB_MCP_SERVER_NAME] = github_mcp_server
+        github_tools = GITHUB_READ_TOOLS
+
     options = ClaudeAgentOptions(
         system_prompt=system_prompt,
         mcp_servers={
             "bugzilla": bugzilla_mcp_server,
             "phabricator": phabricator_mcp_server,
+            **github_servers,
             "firefox": firefox_server,
             ACTIONS_SERVER_NAME: actions_server,
         },
@@ -211,6 +224,7 @@ async def run_bug_fix(
             *SOURCE_WRITE_TOOLS,
             *BUGZILLA_READ_TOOLS,
             *PHABRICATOR_READ_TOOLS,
+            *github_tools,
             *enabled_action_tools,
             *FIREFOX_TOOLS,
         ],

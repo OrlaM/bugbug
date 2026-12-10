@@ -49,6 +49,12 @@ hackbot-api starts follow-up runs from webhooks:
 - `BUGZILLA_NEEDINFO_FLAG_ID` and `COMMENT` (optional, together): answer a needinfo
   request. Can't be combined with `REVISION_ID`.
 - `MODEL`, `MAX_TURNS`, `EFFORT` (optional): Claude settings.
+- `GITHUB_MCP_URL` (optional): the shared GitHub MCP service's MCP endpoint. When
+  set, the agent gets the read-only `mcp__github__pull_request_read` and
+  `mcp__github__issue_read` tools. Over HTTPS each request carries a Google
+  identity token for the service, kept fresh for the whole run; over plain HTTP
+  (local compose) it carries none. `GITHUB_MCP_AUDIENCE` overrides the token's
+  audience, which defaults to the service URL.
 
 ## Output
 

@@ -17,6 +17,14 @@ PHABRICATOR_READ_TOOLS = [
     "mcp__phabricator__get_revision_diff",
 ]
 
+# The shared GitHub MCP service's tools, as passed to its --tools flag. Keep in
+# sync with services/github-mcp.
+GITHUB_MCP_SERVER_NAME = "github"
+GITHUB_TOOLS = ["pull_request_read", "issue_read"]
+
+# GitHub MCP tool names as exposed to the agent (mcp__<server>__<tool>).
+GITHUB_READ_TOOLS = [f"mcp__{GITHUB_MCP_SERVER_NAME}__{tool}" for tool in GITHUB_TOOLS]
+
 # Action types that the agent may record in any bug-fix workflow.
 BUG_FIX_ACTIONS = [
     "bugzilla.update_bug",
