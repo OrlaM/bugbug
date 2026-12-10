@@ -1,6 +1,43 @@
+# The GitHub MCP service and its auth proxy, for local development.
+#
+#   GITHUB_PROXY_STATIC_TOKEN=<read-only token> \
+#     docker compose -f services/github-mcp/compose.yml up -d --build
+#
+# The MCP server listens at http://127.0.0.1:8082/ on the host, and at
+# http://github-mcp:8082/ for containers in this Compose project (the bug-fix
+# compose file includes this one). Use a fine-grained token that can only read
+# public repositories; the proxy forwards reads only, but the token is what
+# GitHub enforces.
+#
+# The server only accepts an https GITHUB_HOST unless the host is localhost.
+# Deployed, the proxy's Cloud Run URL is https. Here the MCP server shares the
+# proxy's network namespace instead, so the proxy is http://localhost:8080 to
+# it: no certificates to make or trust. retest/compose.yml covers the deployed
+# shape, with the proxy behind TLS at a non-localhost name.
+
 services:
-  github-mcp:
-    image: ghcr.io/github/github-mcp-server:v2.0.3
-    command: ["http", "--read-only", "--toolsets=repos,pull_requests,issues"]
+  github-proxy:
+    build:
+      context: ../..
+      dockerfile: services/github-proxy/Dockerfile
+    environment:
+      GITHUB_PROXY_TOKEN_SOURCE: static
+      GITHUB_PROXY_STATIC_TOKEN: ${GITHUB_PROXY_STATIC_TOKEN:?set GITHUB_PROXY_STATIC_TOKEN to a read-only GitHub token}
+      GITHUB_PROXY_REPOS: ${GITHUB_PROXY_REPOS:-mozilla-mobile/firefox-ios}
+    # The MCP server runs in this container's network namespace, so its port
+    # is published, and its name answered, from here.
     ports:
       - "127.0.0.1:8082:8082"
+    networks:
+      default:
+        aliases:
+          - github-mcp
+
+  github-mcp:
+    build: .
+    network_mode: service:github-proxy
+    environment:
+      GITHUB_HOST: http://localhost:8080
+    depends_on:
+      github-proxy:
+        condition: service_started

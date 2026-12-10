@@ -1,3 +1,9 @@
+# The GitHub MCP service and its auth proxy (services/github-mcp), so local
+# runs reach GitHub the way deployed ones do. It needs
+# GITHUB_PROXY_STATIC_TOKEN, a read-only GitHub token; see that compose file.
+include:
+  - ../../services/github-mcp/compose.yml
+
 services:
   bug-fix-broker:
     build:
@@ -29,11 +35,15 @@ services:
       # /artifacts/<run_id>, bind-mounted to the host's ~/hackbot/artifacts so
       # compose and direct runs land in the same user-scoped location.
       - ARTIFACTS_DIR=/artifacts
+      # No identity token locally: the MCP service isn't behind Cloud Run IAM.
+      - GITHUB_MCP_URL=http://github-mcp:8082/
     volumes:
       - workspace:/workspace
       - ${HOME}/hackbot/artifacts:/artifacts
     depends_on:
       bug-fix-broker:
+        condition: service_started
+      github-mcp:
         condition: service_started
 
 volumes:

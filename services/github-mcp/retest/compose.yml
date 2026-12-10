@@ -1,0 +1,167 @@
+# The retest's services: the MCP server as deployed (https, non-localhost
+# GITHUB_HOST), a proxy, and a stub GitHub. Run it with retest.sh, which sets
+# the profile and variables below; see the README.
+#
+#   retest (runner) ──▶ github-mcp ──https──▶ tap ──▶ proxy ──▶ upstream-stub
+#                       (image from           (records,  (real or   (fake GitHub,
+#                        ../Dockerfile)        TLS for     stub)      records)
+#                                              github-proxy.test)
+#
+# The tap stands in for the proxy's Cloud Run front end: it serves
+# https://github-proxy.test with a certificate from a throwaway CA, which the
+# MCP server trusts through SSL_CERT_FILE, and records what the server sends.
+
+name: github-mcp-retest
+
+x-python: &python
+  image: python:3.14-slim
+  volumes:
+    - ./:/retest:ro
+    - certs:/certs
+
+# Ready when /health answers, so nothing calls a proxy that isn't listening.
+x-proxy-healthcheck: &proxy-healthcheck
+  test:
+    [
+      "CMD",
+      "python",
+      "-c",
+      "import urllib.request; urllib.request.urlopen('http://localhost:8080/health')",
+    ]
+  interval: 1s
+  retries: 60
+
+services:
+  upstream-stub:
+    <<: *python
+    command: ["python", "/retest/stub.py", "upstream"]
+    environment:
+      PORT: "9000"
+      STUB_TOKEN_TTL_SECONDS: ${RETEST_TOKEN_TTL_SECONDS:-8}
+      # What a proxy with the static token source sends in stub mode. Fixed:
+      # in live mode RETEST_STATIC_TOKEN is a real token, kept from the stub.
+      STUB_STATIC_TOKEN: github_pat_retest_static
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:9000/_stub/recorded')",
+        ]
+      interval: 1s
+      retries: 30
+
+  # The real proxy, built from source (profile real-proxy, the default).
+  github-proxy:
+    profiles: ["real-proxy"]
+    build:
+      context: ../../..
+      dockerfile: services/github-proxy/Dockerfile
+    environment:
+      GITHUB_PROXY_TOKEN_SOURCE: ${RETEST_TOKEN_SOURCE:-app}
+      GITHUB_PROXY_STATIC_TOKEN: ${RETEST_STATIC_TOKEN:-github_pat_retest_static}
+      GITHUB_PROXY_APP_ID: "1"
+      GITHUB_PROXY_APP_INSTALLATION_ID: "1"
+      # A throwaway key retest.sh makes for each run; the stub doesn't check it.
+      GITHUB_PROXY_APP_PRIVATE_KEY: ${RETEST_APP_PRIVATE_KEY:-}
+      GITHUB_PROXY_REPOS: ${RETEST_REPO:-mozilla-mobile/firefox-ios}
+      GITHUB_PROXY_TOKEN_REFRESH_MARGIN_SECONDS: "2"
+      GITHUB_PROXY_APP_PERMISSIONS: ${RETEST_APP_PERMISSIONS:-contents:read,issues:read,metadata:read,pull_requests:read}
+      GITHUB_PROXY_API_URL: ${RETEST_API_URL:-http://upstream-stub:9000}
+      GITHUB_PROXY_RAW_URL: ${RETEST_RAW_URL:-http://upstream-stub:9000/raw}
+    networks:
+      default:
+        aliases: [proxy]
+    healthcheck: *proxy-healthcheck
+    depends_on:
+      upstream-stub:
+        condition: service_healthy
+
+  # A stand-in that follows the shared contract (profile stub-proxy), for
+  # running the retest without services/github-proxy.
+  stub-proxy:
+    <<: *python
+    profiles: ["stub-proxy"]
+    command: ["python", "/retest/stub.py", "proxy"]
+    environment:
+      PORT: "8080"
+      STUB_PROXY_API_URL: http://upstream-stub:9000
+      STUB_PROXY_TOKEN_SOURCE: ${RETEST_TOKEN_SOURCE:-app}
+      STUB_PROXY_STATIC_TOKEN: ${RETEST_STATIC_TOKEN:-github_pat_retest_static}
+      STUB_PROXY_REFRESH_MARGIN_SECONDS: "2"
+    networks:
+      default:
+        aliases: [proxy]
+    healthcheck: *proxy-healthcheck
+    depends_on:
+      upstream-stub:
+        condition: service_healthy
+
+  tap:
+    <<: *python
+    command: ["python", "/retest/stub.py", "tap"]
+    environment:
+      PORT: "443"
+      TAP_TARGET: http://proxy:8080
+      TAP_TLS_DIR: /certs
+      TAP_TLS_NAME: github-proxy.test
+    networks:
+      default:
+        aliases: [github-proxy.test]
+    # Whichever proxy the profile runs.
+    depends_on:
+      github-proxy:
+        condition: service_healthy
+        required: false
+      stub-proxy:
+        condition: service_healthy
+        required: false
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, sys; sys.exit(not os.path.exists('/certs/ca.pem'))",
+        ]
+      interval: 1s
+      retries: 30
+
+  github-mcp:
+    build: ..
+    environment:
+      GITHUB_HOST: https://github-proxy.test
+      # Trust only the retest's CA. The upstream image is distroless, and Go
+      # reads this on Linux.
+      SSL_CERT_FILE: /certs/ca.pem
+    volumes:
+      - certs:/certs:ro
+    depends_on:
+      tap:
+        condition: service_healthy
+
+  retest:
+    <<: *python
+    profiles: ["run"]
+    command: ["python", "/retest/retest.py"]
+    environment:
+      MCP_URL: http://github-mcp:8082/
+      MCP_GITHUB_HOST: https://github-proxy.test
+      TAP_URL: https://github-proxy.test
+      TAP_CA: /certs/ca.pem
+      PROXY_URL: http://proxy:8080
+      UPSTREAM_URL: http://upstream-stub:9000
+      RETEST_MODE: ${RETEST_MODE:-stub}
+      RETEST_TOKEN_SOURCE: ${RETEST_TOKEN_SOURCE:-app}
+      RETEST_PROXY: ${RETEST_PROXY:-real}
+      REFRESH_WAIT_SECONDS: ${REFRESH_WAIT_SECONDS:-12}
+      RETEST_REPO: ${RETEST_REPO:-mozilla-mobile/firefox-ios}
+      RETEST_ISSUE: ${RETEST_ISSUE:-1}
+      RETEST_PR: ${RETEST_PR:-2}
+    depends_on:
+      github-mcp:
+        condition: service_started
+
+volumes:
+  certs:
