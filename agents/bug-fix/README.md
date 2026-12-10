@@ -52,9 +52,12 @@ hackbot-api starts follow-up runs from webhooks:
 - `GITHUB_MCP_URL` (optional): the shared GitHub MCP service's MCP endpoint. When
   set, the agent gets the read-only `mcp__github__pull_request_read` and
   `mcp__github__issue_read` tools. Over HTTPS each request carries a Google
-  identity token for the service, kept fresh for the whole run; over plain HTTP
-  (local compose) it carries none. `GITHUB_MCP_AUDIENCE` overrides the token's
-  audience, which defaults to the service URL.
+  identity token for the service in `X-Serverless-Authorization`, kept fresh for
+  the whole run; over plain HTTP (local compose) it carries none. `Authorization`
+  always carries a fixed placeholder, because github-mcp-server only accepts
+  GitHub-shaped tokens there (see [`config.py`](hackbot_agents/bug_fix/config.py)).
+  `GITHUB_MCP_AUDIENCE` overrides the token's audience, which defaults to the
+  service URL.
 
 ## Output
 

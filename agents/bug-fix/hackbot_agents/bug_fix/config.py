@@ -25,6 +25,17 @@ GITHUB_TOOLS = ["pull_request_read", "issue_read"]
 # GitHub MCP tool names as exposed to the agent (mcp__<server>__<tool>).
 GITHUB_READ_TOOLS = [f"mcp__{GITHUB_MCP_SERVER_NAME}__{tool}" for tool in GITHUB_TOOLS]
 
+# How requests to the GitHub MCP service are authenticated. github-mcp-server's
+# HTTP mode rejects (400) an Authorization header that doesn't hold a
+# GitHub-shaped token (pkg/utils/token.go, ParseAuthorizationHeader), so the
+# Google identity token for Cloud Run IAM goes in X-Serverless-Authorization, and
+# Authorization carries a fixed placeholder the server accepts. The auth proxy
+# drops it and uses its own token. It is not a secret and not a real token. To
+# send the identity token in Authorization instead, set the token header to
+# "Authorization" and drop the placeholder.
+GITHUB_MCP_TOKEN_HEADER = "X-Serverless-Authorization"
+GITHUB_MCP_STATIC_HEADERS = {"Authorization": "Bearer github_pat_hackbot_placeholder"}
+
 # Action types that the agent may record in any bug-fix workflow.
 BUG_FIX_ACTIONS = [
     "bugzilla.update_bug",

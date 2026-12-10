@@ -11,7 +11,11 @@ from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .agent import BugFixResult, run_bug_fix
-from .config import GITHUB_MCP_SERVER_NAME
+from .config import (
+    GITHUB_MCP_SERVER_NAME,
+    GITHUB_MCP_STATIC_HEADERS,
+    GITHUB_MCP_TOKEN_HEADER,
+)
 
 log = logging.getLogger("hackbot_agents.bug_fix")
 
@@ -78,7 +82,8 @@ def github_mcp_server(inputs: AgentInputs) -> Iterator[McpServerConfig | None]:
 
     Over HTTPS (the deployed Cloud Run service) every request carries a Google
     identity token, kept fresh until the context exits. Over plain HTTP (local
-    compose) it carries no token, so one is never sent unencrypted.
+    compose) it carries no token, so one is never sent unencrypted. Either way it
+    carries the fixed headers the service needs (see config.py).
     """
     url = inputs.github_mcp_url
     if not url:
@@ -86,10 +91,14 @@ def github_mcp_server(inputs: AgentInputs) -> Iterator[McpServerConfig | None]:
         return
     if urlsplit(url).scheme != "https":
         log.info("GitHub MCP at %s: plain HTTP, so no identity token", url)
-        yield {"type": "http", "url": url}
+        yield {"type": "http", "url": url, "headers": dict(GITHUB_MCP_STATIC_HEADERS)}
         return
     with google_id_token_mcp_server(
-        url, name=GITHUB_MCP_SERVER_NAME, audience=inputs.github_mcp_audience
+        url,
+        name=GITHUB_MCP_SERVER_NAME,
+        audience=inputs.github_mcp_audience,
+        token_header=GITHUB_MCP_TOKEN_HEADER,
+        static_headers=GITHUB_MCP_STATIC_HEADERS,
     ) as server:
         # headersHelper is a Claude Code field the SDK's TypedDict doesn't
         # declare. The SDK passes external server configs to the CLI as they are.

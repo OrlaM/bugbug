@@ -48,6 +48,36 @@ def test_headers_helper_reads_the_current_token(tmp_path):
     assert _run_helper(command) == {"Authorization": "Bearer second.jwt"}
 
 
+def test_headers_helper_custom_token_header_and_static_headers(tmp_path):
+    token_file = tmp_path / "identity-token"
+    token_file.write_text("the.jwt")
+    # Values with shell and JSON metacharacters, to check they arrive intact.
+    static = {"Authorization": "Bearer placeholder", "X-Odd": "a \"b\" 'c' $d"}
+
+    command = mcp_auth.headers_helper_command(
+        token_file, token_header="X-Serverless-Authorization", static_headers=static
+    )
+
+    assert _run_helper(command) == {
+        "X-Serverless-Authorization": "Bearer the.jwt",
+        **static,
+    }
+
+
+def test_server_config_rejects_static_header_clashing_with_token(monkeypatch):
+    monkeypatch.setattr(wif, "fetch_gcp_identity_token", lambda audience: "tok")
+
+    with (
+        pytest.raises(ValueError, match="already sets"),
+        mcp_auth.google_id_token_mcp_server(
+            "https://svc-abc-uc.a.run.app/mcp",
+            name="github",
+            static_headers={"authorization": "Bearer x"},
+        ),
+    ):
+        pytest.fail("yielded a config with two Authorization headers")
+
+
 def test_headers_helper_fails_without_token_file(tmp_path):
     command = mcp_auth.headers_helper_command(tmp_path / "missing")
 

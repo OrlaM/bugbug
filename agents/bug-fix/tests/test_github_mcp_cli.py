@@ -6,7 +6,10 @@ the server's headersHelper, reconnects and retries the call once.
 
 It runs the CLI bundled with claude-agent-sdk against two local servers: a fake
 Anthropic Messages API that scripts three tool calls, and a fake MCP server that
-accepts only the current bearer token. The token comes from the real
+checks the headers as the deployed path would. Like Cloud Run IAM, it refuses
+(401) a request whose identity token, in the agent's token header, isn't the
+current one. Like github-mcp-server, it refuses (400) one whose Authorization
+isn't the GitHub-shaped placeholder. The token comes from the real
 google_id_token_mcp_server, with only the metadata-server fetch faked. Before the
 second and third calls the fake API "expires" the token, as happens about once
 an hour in a real run: the MCP server stops accepting it and the fake metadata
@@ -29,7 +32,11 @@ import uuid
 import pytest
 import uvicorn
 from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, ResultMessage
-from hackbot_agents.bug_fix.config import GITHUB_READ_TOOLS
+from hackbot_agents.bug_fix.config import (
+    GITHUB_MCP_STATIC_HEADERS,
+    GITHUB_MCP_TOKEN_HEADER,
+    GITHUB_READ_TOOLS,
+)
 from hackbot_runtime import mcp_auth, wif
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
@@ -60,7 +67,7 @@ class Tokens:
 
 
 def _mcp_app(tokens: Tokens, requests: list[tuple[str | None, str | None, int]]):
-    """A stateless MCP server with one tool that rejects stale bearer tokens."""
+    """A stateless MCP server with one tool that checks the auth headers."""
     fast = FastMCP(
         "github",
         stateless_http=True,
@@ -79,9 +86,13 @@ def _mcp_app(tokens: Tokens, requests: list[tuple[str | None, str | None, int]])
     async def app(scope, receive, send):
         if scope["type"] != "http":
             return await inner(scope, receive, send)
-        headers = dict(scope["headers"])
-        auth = headers.get(b"authorization", b"").decode()
-        token = auth.removeprefix("Bearer ") if auth.startswith("Bearer ") else None
+        headers = {k.decode().lower(): v.decode() for k, v in scope["headers"]}
+        bearer = headers.get(GITHUB_MCP_TOKEN_HEADER.lower(), "")
+        token = bearer.removeprefix("Bearer ") if bearer.startswith("Bearer ") else None
+        github_auth_ok = all(
+            headers.get(name.lower()) == value
+            for name, value in GITHUB_MCP_STATIC_HEADERS.items()
+        )
         # Read the body to log the JSON-RPC method, then replay it.
         messages, body = [], b""
         while True:
@@ -91,11 +102,16 @@ def _mcp_app(tokens: Tokens, requests: list[tuple[str | None, str | None, int]])
             if not message.get("more_body"):
                 break
         method = json.loads(body).get("method") if body else None
-        status = 200 if token == tokens.current else 401
+        if token != tokens.current:
+            status = 401
+        elif not github_auth_ok:
+            status = 400
+        else:
+            status = 200
         requests.append((token, method, status))
-        if status == 401:
-            await send({"type": "http.response.start", "status": 401, "headers": []})
-            await send({"type": "http.response.body", "body": b"expired"})
+        if status != 200:
+            await send({"type": "http.response.start", "status": status, "headers": []})
+            await send({"type": "http.response.body", "body": b"refused"})
             return
 
         async def replay():
@@ -226,6 +242,8 @@ async def test_cli_retries_with_refreshed_token(tmp_path, monkeypatch):
         with mcp_auth.google_id_token_mcp_server(
             f"http://127.0.0.1:{mcp_port}/mcp",
             name="github",
+            token_header=GITHUB_MCP_TOKEN_HEADER,
+            static_headers=GITHUB_MCP_STATIC_HEADERS,
             refresh_seconds=0.2,
             token_file=token_file,
         ) as server:
@@ -275,3 +293,5 @@ async def test_cli_retries_with_refreshed_token(tmp_path, monkeypatch):
         ("token-2", 401),
         ("token-3", 200),
     ]
+    # Every request, handshake included, carried the placeholder Authorization.
+    assert all(status != 400 for _, _, status in mcp_requests)

@@ -8,11 +8,13 @@ from agent_tools.firefox import FirefoxContext
 from claude_agent_sdk import ResultMessage
 from hackbot_agents.bug_fix import agent
 from hackbot_agents.bug_fix.__main__ import AgentInputs, github_mcp_server
-from hackbot_agents.bug_fix.config import GITHUB_READ_TOOLS
+from hackbot_agents.bug_fix.config import GITHUB_MCP_STATIC_HEADERS, GITHUB_READ_TOOLS
 from hackbot_runtime import wif
 
 MCP_URL = "https://github-mcp-abc123-uc.a.run.app/mcp"
 SERVICE_URL = "https://github-mcp-abc123-uc.a.run.app"
+# github-mcp-server only accepts GitHub-shaped tokens in Authorization.
+PLACEHOLDER = {"Authorization": "Bearer github_pat_hackbot_placeholder"}
 
 
 @pytest.fixture(autouse=True)
@@ -64,6 +66,12 @@ def test_url_read_from_env(monkeypatch):
     assert inputs.github_mcp_audience == "custom-audience"
 
 
+def test_placeholder_is_shaped_like_a_github_token():
+    # A ghp_ prefix would look like a leaked classic token to secret scanners.
+    assert GITHUB_MCP_STATIC_HEADERS == PLACEHOLDER
+    assert PLACEHOLDER["Authorization"].startswith("Bearer github_pat_")
+
+
 def test_plain_http_server_gets_no_identity_token(monkeypatch):
     def _should_not_fetch(audience):
         raise AssertionError("fetched an identity token for a plain HTTP server")
@@ -73,7 +81,11 @@ def test_plain_http_server_gets_no_identity_token(monkeypatch):
     with github_mcp_server(
         _inputs(github_mcp_url="http://github-mcp:8082/mcp")
     ) as server:
-        assert server == {"type": "http", "url": "http://github-mcp:8082/mcp"}
+        assert server == {
+            "type": "http",
+            "url": "http://github-mcp:8082/mcp",
+            "headers": PLACEHOLDER,
+        }
 
 
 def test_https_server_sends_identity_token_for_service_url(monkeypatch):
@@ -90,8 +102,11 @@ def test_https_server_sends_identity_token_for_service_url(monkeypatch):
         assert server["type"] == "http"
         assert server["url"] == MCP_URL
         assert "headers" not in server
+        # Cloud Run IAM checks X-Serverless-Authorization when it is present, and
+        # github-mcp-server gets the placeholder in Authorization.
         assert _run_helper(server["headersHelper"]) == {
-            "Authorization": "Bearer the.id.token"
+            "X-Serverless-Authorization": "Bearer the.id.token",
+            **PLACEHOLDER,
         }
     assert audiences == [SERVICE_URL]
 
