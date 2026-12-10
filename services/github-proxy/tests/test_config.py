@@ -1,0 +1,79 @@
+import pytest
+from conftest import STATIC_TOKEN
+from github_proxy.config import Settings
+from pydantic import ValidationError
+
+
+@pytest.fixture(autouse=True)
+def clean_env(monkeypatch):
+    for name in (
+        "PORT",
+        "GITHUB_PROXY_TOKEN_SOURCE",
+        "GITHUB_PROXY_STATIC_TOKEN",
+        "GITHUB_PROXY_APP_ID",
+        "GITHUB_PROXY_APP_INSTALLATION_ID",
+        "GITHUB_PROXY_APP_PRIVATE_KEY",
+        "GITHUB_PROXY_REPOS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_defaults_from_env(monkeypatch):
+    monkeypatch.setenv("GITHUB_PROXY_STATIC_TOKEN", STATIC_TOKEN)
+    settings = Settings()
+    assert settings.port == 8080
+    assert settings.token_source == "static"
+    assert settings.repos == ["mozilla-mobile/firefox-ios"]
+
+
+def test_port_and_repos_from_env(monkeypatch):
+    monkeypatch.setenv("GITHUB_PROXY_STATIC_TOKEN", STATIC_TOKEN)
+    monkeypatch.setenv("PORT", "9000")
+    monkeypatch.setenv(
+        "GITHUB_PROXY_REPOS", "mozilla-mobile/firefox-ios, mozilla-mobile/fenix,"
+    )
+    settings = Settings()
+    assert settings.port == 9000
+    assert settings.repos == ["mozilla-mobile/firefox-ios", "mozilla-mobile/fenix"]
+    assert settings.repo_owner == "mozilla-mobile"
+    assert settings.repo_names == ["firefox-ios", "fenix"]
+
+
+def test_app_settings_from_env(monkeypatch, private_key_pem):
+    monkeypatch.setenv("GITHUB_PROXY_TOKEN_SOURCE", "app")
+    monkeypatch.setenv("GITHUB_PROXY_APP_ID", "1234")
+    monkeypatch.setenv("GITHUB_PROXY_APP_INSTALLATION_ID", "42")
+    monkeypatch.setenv("GITHUB_PROXY_APP_PRIVATE_KEY", private_key_pem)
+    settings = Settings()
+    assert settings.app_id == 1234
+    assert settings.app_installation_id == 42
+
+
+def test_static_needs_a_token():
+    with pytest.raises(ValidationError, match="GITHUB_PROXY_STATIC_TOKEN"):
+        Settings()
+
+
+def test_app_needs_its_settings():
+    with pytest.raises(ValidationError, match="GITHUB_PROXY_APP_ID"):
+        Settings(token_source="app")
+
+
+def test_app_key_must_be_pem():
+    with pytest.raises(ValidationError, match="isn't a PEM key") as e:
+        Settings(
+            token_source="app",
+            app_id=1,
+            app_installation_id=2,
+            app_private_key="not-a-key-placeholder",
+        )
+    assert "not-a-key-placeholder" not in str(e.value)
+
+
+@pytest.mark.parametrize(
+    "repos",
+    ["", "firefox-ios", "a/b/c", "/x", "mozilla-mobile/firefox-ios,mozilla/fenix"],
+)
+def test_bad_repos(repos):
+    with pytest.raises(ValidationError):
+        Settings(static_token=STATIC_TOKEN, repos=repos)
