@@ -33,7 +33,6 @@ from urllib.parse import unquote
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from starlette.background import BackgroundTask
 
 from github_proxy.config import Settings
 from github_proxy.graphql_guard import RejectedQuery, check_graphql_body
@@ -69,7 +68,7 @@ DROPPED_RESPONSE_HEADERS = {
     "proxy-authenticate",
     "proxy-authorization",
     "set-cookie",
-    "te",
+    "te",  # codespell:ignore
     "trailer",
     "trailers",
     "transfer-encoding",
@@ -234,11 +233,17 @@ def create_app(
             provider.invalidate(token)
 
         base = public_base_url(request, settings)
-        response = StreamingResponse(
-            upstream.aiter_raw(),
-            status_code=upstream.status_code,
-            background=BackgroundTask(upstream.aclose),
-        )
+
+        async def body():
+            # Closed here rather than in a background task, which doesn't run
+            # if the caller goes away mid-response.
+            try:
+                async for chunk in upstream.aiter_raw():
+                    yield chunk
+            finally:
+                await upstream.aclose()
+
+        response = StreamingResponse(body(), status_code=upstream.status_code)
         for name, value in upstream.headers.multi_items():
             lower = name.lower()
             if lower in DROPPED_RESPONSE_HEADERS:

@@ -131,7 +131,12 @@ class AppTokenProvider:
         if response.status_code != 201:
             raise TokenError(f"minting failed: GitHub returned {response.status_code}")
 
-        body = response.json()
+        try:
+            body = response.json()
+        except ValueError:
+            raise TokenError("minting failed: GitHub's response isn't JSON") from None
+        if not isinstance(body, dict):
+            raise TokenError("minting failed: unexpected response from GitHub")
         token = body.get("token")
         if not isinstance(token, str) or not token:
             raise TokenError("minting failed: no token in GitHub's response")
