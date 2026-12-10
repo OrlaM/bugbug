@@ -20,19 +20,17 @@ from typing import Protocol
 import httpx
 import jwt
 
-from github_proxy.config import Settings
+from github_proxy.config import DEFAULT_API_URL, DEFAULT_APP_PERMISSIONS, Settings
 
 logger = logging.getLogger(__name__)
 
-GITHUB_API = "https://api.github.com"
+# Every App gets metadata:read on the repositories it can reach, so a token
+# may carry it even when it wasn't asked for.
+IMPLIED_PERMISSIONS = {"metadata": "read"}
 
-# Exactly what a minted token may do. GitHub refuses to mint if the App lacks
-# one of these, and the response is checked to grant nothing more.
-READ_ONLY_PERMISSIONS = {
-    "contents": "read",
-    "issues": "read",
-    "metadata": "read",
-    "pull_requests": "read",
+GITHUB_HEADERS = {
+    "Accept": "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
 }
 
 
@@ -69,9 +67,17 @@ class AppTokenProvider:
         owner: str,
         repos: list[str],
         client: httpx.AsyncClient,
+        permissions: dict[str, str] | None = None,
+        api_url: str = DEFAULT_API_URL,
         refresh_margin_seconds: float = 300,
         clock: Callable[[], float] = time.time,
     ) -> None:
+        # Exactly what a minted token may do: read-only (the settings refuse
+        # anything else), and the response is checked to grant nothing more.
+        self._permissions = dict(permissions or DEFAULT_APP_PERMISSIONS)
+        if any(level != "read" for level in self._permissions.values()):
+            raise ValueError("minted tokens are read-only")
+        self._api_url = api_url.rstrip("/")
         self._app_id = app_id
         self._installation_id = installation_id
         self._private_key = private_key
@@ -115,21 +121,17 @@ class AppTokenProvider:
     async def _mint(self) -> tuple[str, float]:
         try:
             response = await self._client.post(
-                f"{GITHUB_API}/app/installations/{self._installation_id}/access_tokens",
+                f"{self._installation_url}/access_tokens",
                 headers={
                     "Authorization": f"Bearer {self._app_jwt()}",
-                    "Accept": "application/vnd.github+json",
-                    "X-GitHub-Api-Version": "2022-11-28",
+                    **GITHUB_HEADERS,
                 },
-                json={
-                    "repositories": self._repos,
-                    "permissions": READ_ONLY_PERMISSIONS,
-                },
+                json={"repositories": self._repos, "permissions": self._permissions},
             )
         except httpx.HTTPError as e:
             raise TokenError(f"minting failed: {type(e).__name__}") from None
         if response.status_code != 201:
-            raise TokenError(f"minting failed: GitHub returned {response.status_code}")
+            raise TokenError(await self._mint_failure(response))
 
         try:
             body = response.json()
@@ -157,6 +159,52 @@ class AppTokenProvider:
         )
         return token, expires_at
 
+    @property
+    def _installation_url(self) -> str:
+        return f"{self._api_url}/app/installations/{self._installation_id}"
+
+    async def _mint_failure(self, response: httpx.Response) -> str:
+        """Say why GitHub wouldn't mint, naming any permission the App lacks.
+
+        GitHub's 422 says only that the requested permissions aren't granted,
+        so ask for the installation's own permissions and compare.
+        """
+        reason = f"minting failed: GitHub returned {response.status_code}"
+        message = _github_message(response)
+        if message:
+            reason += f" ({message})"
+        if response.status_code != 422:
+            return reason
+        try:
+            installation = await self._client.get(
+                self._installation_url,
+                headers={
+                    "Authorization": f"Bearer {self._app_jwt()}",
+                    **GITHUB_HEADERS,
+                },
+            )
+            granted = (
+                installation.json().get("permissions")
+                if installation.is_success
+                else None
+            )
+        except httpx.HTTPError, ValueError, AttributeError:
+            granted = None
+        if not isinstance(granted, dict):
+            return f"{reason}; requested {_describe(self._permissions)}"
+        missing = {
+            name: level
+            for name, level in self._permissions.items()
+            if granted.get(name) not in ("read", "write", "admin")
+        }
+        if not missing:
+            return f"{reason}; requested {_describe(self._permissions)}"
+        return (
+            f"{reason}: the App installation doesn't grant {_describe(missing)} "
+            f"(it grants {_describe(granted) or 'nothing'}). Grant it to the App, "
+            "or leave it out of GITHUB_PROXY_APP_PERMISSIONS"
+        )
+
     def _check_grant(self, body: dict) -> None:
         """Refuse a token that reaches further than asked, or reaches a private repo.
 
@@ -169,10 +217,11 @@ class AppTokenProvider:
             raise TokenError("refusing a token that isn't limited to selected repos")
 
         permissions = body.get("permissions") or {}
+        allowed = {**IMPLIED_PERMISSIONS, **self._permissions}
         extra = {
             name: level
             for name, level in permissions.items()
-            if READ_ONLY_PERMISSIONS.get(name) != level
+            if allowed.get(name) != level
         }
         if extra:
             raise TokenError(
@@ -200,16 +249,25 @@ class AppTokenProvider:
     async def _revoke(self, token: str) -> None:
         try:
             await self._client.delete(
-                f"{GITHUB_API}/installation/token",
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Accept": "application/vnd.github+json",
-                    "X-GitHub-Api-Version": "2022-11-28",
-                },
+                f"{self._api_url}/installation/token",
+                headers={"Authorization": f"Bearer {token}", **GITHUB_HEADERS},
             )
         except httpx.HTTPError as e:
             # It expires within the hour anyway.
             logger.warning("Couldn't revoke a refused token: %s", type(e).__name__)
+
+
+def _github_message(response: httpx.Response) -> str:
+    """GitHub's error message, short. Error bodies never carry a token."""
+    try:
+        message = response.json().get("message")
+    except ValueError, AttributeError:
+        return ""
+    return message[:200] if isinstance(message, str) else ""
+
+
+def _describe(permissions: dict) -> str:
+    return ", ".join(f"{name}:{level}" for name, level in sorted(permissions.items()))
 
 
 def make_token_provider(
@@ -229,6 +287,8 @@ def make_token_provider(
         owner=settings.repo_owner,
         repos=settings.repo_names,
         client=client,
+        permissions=settings.app_permissions,
+        api_url=settings.api_url,
         refresh_margin_seconds=settings.token_refresh_margin_seconds,
         clock=clock,
     )

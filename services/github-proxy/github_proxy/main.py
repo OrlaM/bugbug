@@ -9,6 +9,9 @@ calls the GHES-style routes below, and this forwards them to GitHub:
   GET and HEAD only.
 - ``/api/uploads/*``: refused.
 
+(GITHUB_PROXY_API_URL and GITHUB_PROXY_RAW_URL replace the two GitHub hosts,
+for tests against a stub.)
+
 The caller's ``Authorization`` (a Google identity token) and every other
 header not on an allowlist are dropped, so neither it nor a future
 private-repo header ever reaches GitHub; this proxy's own token is added.
@@ -22,6 +25,7 @@ need a real caller check here first (a separate header, checked and never
 forwarded).
 """
 
+import functools
 import logging
 import math
 import re
@@ -34,15 +38,12 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from github_proxy.config import Settings
+from github_proxy.config import DEFAULT_API_URL, DEFAULT_RAW_URL, Settings
 from github_proxy.graphql_guard import RejectedQuery, check_graphql_body
 from github_proxy.rate_limit import RateLimiter
 from github_proxy.tokens import TokenError, make_token_provider
 
 logger = logging.getLogger(__name__)
-
-API_HOST = "api.github.com"
-RAW_HOST = "raw.githubusercontent.com"
 
 ALL_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
 READ_METHODS = {"GET", "HEAD"}
@@ -75,9 +76,6 @@ DROPPED_RESPONSE_HEADERS = {
     "upgrade",
 }
 
-_API_URL = re.compile(r"https://api\.github\.com/", re.IGNORECASE)
-_RAW_URL = re.compile(r"https://raw\.githubusercontent\.com/", re.IGNORECASE)
-
 
 def _error(status: int, message: str, **headers: str) -> JSONResponse:
     return JSONResponse({"message": message}, status_code=status, headers=headers)
@@ -107,10 +105,23 @@ def public_base_url(request: Request, settings: Settings) -> str:
     return f"{proto}://{host}"
 
 
-def rewrite_github_urls(value: str, base: str) -> str:
-    """Point GitHub API and raw URLs in a Link or Location header back here."""
-    value = _API_URL.sub(lambda _: f"{base}/api/v3/", value)
-    return _RAW_URL.sub(lambda _: f"{base}/raw/", value)
+@functools.cache
+def _url_prefix(url: str) -> re.Pattern[str]:
+    return re.compile(re.escape(url.rstrip("/")) + "/", re.IGNORECASE)
+
+
+def rewrite_github_urls(
+    value: str,
+    base: str,
+    api_url: str = DEFAULT_API_URL,
+    raw_url: str = DEFAULT_RAW_URL,
+) -> str:
+    """Point upstream API and raw URLs in a Link or Location header back here.
+
+    The upstream URLs are GitHub's unless overridden (e.g. a stub in tests).
+    """
+    value = _url_prefix(api_url).sub(lambda _: f"{base}/api/v3/", value)
+    return _url_prefix(raw_url).sub(lambda _: f"{base}/raw/", value)
 
 
 def _upstream_path(request: Request, prefix: bytes) -> bytes | None:
@@ -140,6 +151,14 @@ def create_app(
     monotonic: Callable[[], float] = time.monotonic,
 ) -> FastAPI:
     settings = settings or Settings()
+    api_base = httpx.URL(settings.api_url)
+    raw_base = httpx.URL(settings.raw_url)
+    for name, url, default in (
+        ("GITHUB_PROXY_API_URL", settings.api_url, DEFAULT_API_URL),
+        ("GITHUB_PROXY_RAW_URL", settings.raw_url, DEFAULT_RAW_URL),
+    ):
+        if url != default:
+            logger.warning("%s is overridden: forwarding to %s, not GitHub", name, url)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -195,11 +214,14 @@ def create_app(
     async def forward(
         request: Request,
         method: str,
-        host: str,
+        upstream_base: httpx.URL,
         raw_path: bytes,
         content: bytes | None = None,
     ) -> Response:
-        url = httpx.URL(scheme="https", host=host).copy_with(raw_path=raw_path)
+        # The host comes only from settings; the caller supplies the path.
+        url = upstream_base.copy_with(
+            raw_path=upstream_base.raw_path.rstrip(b"/") + raw_path
+        )
         headers = {
             name: value
             for name, value in request.headers.items()
@@ -249,7 +271,9 @@ def create_app(
             if lower in DROPPED_RESPONSE_HEADERS:
                 continue
             if lower in ("link", "location"):
-                value = rewrite_github_urls(value, base)
+                value = rewrite_github_urls(
+                    value, base, settings.api_url, settings.raw_url
+                )
             response.raw_headers.append((lower.encode(), value.encode("latin-1")))
         return response
 
@@ -280,7 +304,7 @@ def create_app(
             forwarded = check_graphql_body(bytes(body))
         except RejectedQuery as e:
             return _error(400, f"rejected GraphQL request: {e}")
-        return await forward(request, "POST", API_HOST, b"/graphql", forwarded)
+        return await forward(request, "POST", api_base, b"/graphql", forwarded)
 
     @app.api_route("/api/v3/{path:path}", methods=ALL_METHODS)
     async def rest(request: Request, path: str):
@@ -295,7 +319,7 @@ def create_app(
             return _error(404, "use /api/graphql")
         if request.url.query:
             raw_path += b"?" + request.url.query.encode("latin-1")
-        return await forward(request, request.method, API_HOST, raw_path)
+        return await forward(request, request.method, api_base, raw_path)
 
     @app.api_route("/raw/{path:path}", methods=ALL_METHODS)
     async def raw(request: Request, path: str):
@@ -309,6 +333,6 @@ def create_app(
             return _error(404, "expected /raw/{owner}/{repo}/{ref}/{path}")
         if request.url.query:
             raw_path += b"?" + request.url.query.encode("latin-1")
-        return await forward(request, request.method, RAW_HOST, raw_path)
+        return await forward(request, request.method, raw_base, raw_path)
 
     return app

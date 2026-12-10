@@ -3,13 +3,28 @@
 Everything is ``GITHUB_PROXY_*`` except ``PORT``, which Cloud Run sets.
 """
 
+import re
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 DEFAULT_REPOS = ["mozilla-mobile/firefox-ios"]
+DEFAULT_API_URL = "https://api.github.com"
+DEFAULT_RAW_URL = "https://raw.githubusercontent.com"
+
+# What a minted token asks for unless GITHUB_PROXY_APP_PERMISSIONS says
+# otherwise. GitHub refuses to mint if the App installation lacks one.
+DEFAULT_APP_PERMISSIONS = {
+    "contents": "read",
+    "issues": "read",
+    "metadata": "read",
+    "pull_requests": "read",
+}
+
+_PERMISSION_NAME = re.compile(r"[a-z][a-z_]*")
 
 
 class Settings(BaseSettings):
@@ -28,6 +43,18 @@ class Settings(BaseSettings):
     app_installation_id: Annotated[int | None, Field(gt=0)] = None
     # The PEM itself, not a path: deploys mount it from Secret Manager.
     app_private_key: SecretStr | None = None
+
+    # The read-only permissions a minted token asks for, as name:read pairs,
+    # comma-separated. Anything but read is refused at startup.
+    app_permissions: Annotated[dict[str, str], NoDecode] = Field(
+        default_factory=lambda: dict(DEFAULT_APP_PERMISSIONS)
+    )
+
+    # Where requests go: REST (and GraphQL at <api_url>/graphql, and token
+    # minting) and raw file reads. Only changed for tests, e.g. a stub GitHub
+    # on a Compose network, which may be plain http.
+    api_url: str = DEFAULT_API_URL
+    raw_url: str = DEFAULT_RAW_URL
 
     # owner/name of every repository a minted token may read. All in one
     # owner, because an installation token covers one account's repositories.
@@ -82,6 +109,46 @@ class Settings(BaseSettings):
     @classmethod
     def _strip_slash(cls, value: str | None) -> str | None:
         return value.rstrip("/") if value else value
+
+    @field_validator("api_url", "raw_url")
+    @classmethod
+    def _check_upstream(cls, value: str) -> str:
+        parts = urlsplit(value)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError(f"{value!r} isn't an http(s) URL")
+        if parts.query or parts.fragment or parts.username or parts.password:
+            raise ValueError(f"{value!r} must be a base URL, without credentials")
+        return value.rstrip("/")
+
+    @field_validator("app_permissions", mode="before")
+    @classmethod
+    def _parse_permissions(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        permissions = {}
+        for item in value.split(","):
+            if not item.strip():
+                continue
+            name, sep, level = item.partition(":")
+            if not sep:
+                raise ValueError(f"{item.strip()!r} isn't name:level")
+            permissions[name.strip()] = level.strip()
+        return permissions
+
+    @field_validator("app_permissions")
+    @classmethod
+    def _check_permissions(cls, permissions: dict[str, str]) -> dict[str, str]:
+        if not permissions:
+            raise ValueError("at least one permission is required")
+        for name, level in permissions.items():
+            if not _PERMISSION_NAME.fullmatch(name):
+                raise ValueError(f"{name!r} isn't a permission name")
+            if level != "read":
+                raise ValueError(
+                    f"{name}:{level} isn't allowed: tokens are read-only, so "
+                    "every permission must be read"
+                )
+        return permissions
 
     @model_validator(mode="after")
     def _check_token_source(self) -> "Settings":

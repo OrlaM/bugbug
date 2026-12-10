@@ -5,8 +5,8 @@ import jwt
 import pytest
 from conftest import MINTED_TOKEN, STATIC_TOKEN
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
-from github_proxy.config import Settings
-from github_proxy.tokens import READ_ONLY_PERMISSIONS, AppTokenProvider, TokenError
+from github_proxy.config import DEFAULT_APP_PERMISSIONS, Settings
+from github_proxy.tokens import AppTokenProvider, TokenError
 
 
 def mint_requests(github):
@@ -183,8 +183,8 @@ async def test_unrequested_repos_are_refused(github, clock, private_key_pem):
 @pytest.mark.parametrize(
     "permissions",
     [
-        {**READ_ONLY_PERMISSIONS, "contents": "write"},
-        {**READ_ONLY_PERMISSIONS, "administration": "read"},
+        {**DEFAULT_APP_PERMISSIONS, "contents": "write"},
+        {**DEFAULT_APP_PERMISSIONS, "administration": "read"},
     ],
 )
 async def test_more_than_read_only_is_refused(
@@ -340,3 +340,112 @@ async def test_a_failed_revoke_still_refuses(github, clock, private_key_pem):
     provider = make_provider(github, clock, private_key_pem)
     with pytest.raises(TokenError, match="selected repos"):
         await provider.get_token()
+
+
+async def test_configured_permissions_are_requested(github, clock, private_key_pem):
+    # The App may be installed without Issues: leave it out, and accept the
+    # metadata:read every App gets anyway.
+    github.mint_with(
+        clock,
+        permissions={"contents": "read", "pull_requests": "read", "metadata": "read"},
+    )
+    provider = make_provider(
+        github,
+        clock,
+        private_key_pem,
+        permissions={"contents": "read", "pull_requests": "read"},
+    )
+    await provider.get_token()
+    [mint] = mint_requests(github)
+    assert json.loads(mint.content)["permissions"] == {
+        "contents": "read",
+        "pull_requests": "read",
+    }
+
+
+async def test_unrequested_permissions_are_refused(github, clock, private_key_pem):
+    github.mint_with(clock, permissions={**DEFAULT_APP_PERMISSIONS})
+    provider = make_provider(
+        github, clock, private_key_pem, permissions={"contents": "read"}
+    )
+    with pytest.raises(TokenError, match="issues"):
+        await provider.get_token()
+
+
+def test_write_permissions_are_never_requested(github, clock, private_key_pem):
+    with pytest.raises(ValueError, match="read-only"):
+        make_provider(github, clock, private_key_pem, permissions={"contents": "write"})
+
+
+def not_granted(request):
+    return httpx.Response(
+        422,
+        json={
+            "message": "The permissions requested are not granted to this installation."
+        },
+    )
+
+
+async def test_a_missing_app_permission_is_named(github, clock, private_key_pem):
+    github.route(
+        "POST", "api.github.com", "/app/installations/42/access_tokens", not_granted
+    )
+    github.route(
+        "GET",
+        "api.github.com",
+        "/app/installations/42",
+        httpx.Response(
+            200,
+            json={
+                "permissions": {
+                    "contents": "read",
+                    "metadata": "read",
+                    "pull_requests": "read",
+                }
+            },
+        ),
+    )
+    provider = make_provider(github, clock, private_key_pem)
+    with pytest.raises(TokenError) as e:
+        await provider.get_token()
+    message = str(e.value)
+    assert "doesn't grant issues:read" in message
+    assert "contents:read, metadata:read, pull_requests:read" in message
+    assert "GITHUB_PROXY_APP_PERMISSIONS" in message
+    # The installation was looked up with the App JWT.
+    [lookup] = [r for r in github.requests if r.method == "GET"]
+    assert lookup.headers["authorization"].startswith("Bearer ey")
+
+
+async def test_missing_permission_without_installation_details(
+    github, clock, private_key_pem
+):
+    github.route(
+        "POST", "api.github.com", "/app/installations/42/access_tokens", not_granted
+    )
+    provider = make_provider(github, clock, private_key_pem)
+    with pytest.raises(TokenError) as e:
+        await provider.get_token()
+    message = str(e.value)
+    assert "422 (The permissions requested are not granted" in message
+    assert (
+        "requested contents:read, issues:read, metadata:read, pull_requests:read"
+        in message
+    )
+
+
+def test_proxy_logs_the_missing_permission(
+    make_client, github, clock, app_settings, caplog
+):
+    github.route(
+        "POST", "api.github.com", "/app/installations/42/access_tokens", not_granted
+    )
+    github.route(
+        "GET",
+        "api.github.com",
+        "/app/installations/42",
+        httpx.Response(200, json={"permissions": {"contents": "read"}}),
+    )
+    client = make_client(app_settings)
+    assert client.get("/api/v3/repos/o/r").status_code == 503
+    assert "doesn't grant issues:read, metadata:read, pull_requests:read" in caplog.text

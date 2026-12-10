@@ -77,3 +77,70 @@ def test_app_key_must_be_pem():
 def test_bad_repos(repos):
     with pytest.raises(ValidationError):
         Settings(static_token=STATIC_TOKEN, repos=repos)
+
+
+def test_upstreams_default_to_github(monkeypatch):
+    monkeypatch.setenv("GITHUB_PROXY_STATIC_TOKEN", STATIC_TOKEN)
+    settings = Settings()
+    assert settings.api_url == "https://api.github.com"
+    assert settings.raw_url == "https://raw.githubusercontent.com"
+
+
+def test_upstreams_from_env(monkeypatch):
+    monkeypatch.setenv("GITHUB_PROXY_STATIC_TOKEN", STATIC_TOKEN)
+    monkeypatch.setenv("GITHUB_PROXY_API_URL", "http://stub:9000/")
+    monkeypatch.setenv("GITHUB_PROXY_RAW_URL", "http://stub:9000/raw")
+    settings = Settings()
+    assert settings.api_url == "http://stub:9000"
+    assert settings.raw_url == "http://stub:9000/raw"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "stub:9000",
+        "ftp://stub",
+        "http://",
+        "http://stub?x=1",
+        "http://stub#x",
+        "http://user:pass@stub",
+    ],
+)
+def test_bad_upstreams(url):
+    with pytest.raises(ValidationError):
+        Settings(static_token=STATIC_TOKEN, api_url=url)
+
+
+def test_default_permissions(monkeypatch):
+    monkeypatch.setenv("GITHUB_PROXY_STATIC_TOKEN", STATIC_TOKEN)
+    assert Settings().app_permissions == {
+        "contents": "read",
+        "issues": "read",
+        "metadata": "read",
+        "pull_requests": "read",
+    }
+
+
+def test_permissions_from_env(monkeypatch):
+    monkeypatch.setenv("GITHUB_PROXY_STATIC_TOKEN", STATIC_TOKEN)
+    monkeypatch.setenv(
+        "GITHUB_PROXY_APP_PERMISSIONS", "contents:read, pull_requests:read,"
+    )
+    assert Settings().app_permissions == {"contents": "read", "pull_requests": "read"}
+
+
+@pytest.mark.parametrize(
+    "permissions",
+    [
+        "contents:write",
+        "contents:read,issues:admin",
+        "contents",
+        "",
+        "Contents:read",
+        "contents:read,issues:",
+    ],
+)
+def test_bad_permissions(monkeypatch, permissions):
+    monkeypatch.setenv("GITHUB_PROXY_APP_PERMISSIONS", permissions)
+    with pytest.raises(ValidationError):
+        Settings(static_token=STATIC_TOKEN)
