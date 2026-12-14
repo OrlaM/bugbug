@@ -27,7 +27,6 @@ forwarded).
 
 import functools
 import logging
-import math
 import re
 import time
 from collections.abc import Callable
@@ -40,7 +39,6 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from github_proxy.config import DEFAULT_API_URL, DEFAULT_RAW_URL, Settings
 from github_proxy.graphql_guard import RejectedQuery, check_graphql_body
-from github_proxy.rate_limit import RateLimiter
 from github_proxy.tokens import TokenError, make_token_provider
 
 logger = logging.getLogger(__name__)
@@ -82,7 +80,7 @@ def _error(status: int, message: str, **headers: str) -> JSONResponse:
 
 
 def caller_address(request: Request) -> str:
-    """The caller's address, for logs and rate limiting.
+    """The caller's address, for logs.
 
     On Cloud Run the client's address is the last X-Forwarded-For entry, added
     by Google's front end; earlier entries come from the caller and can't be
@@ -184,21 +182,11 @@ def create_app(
         redoc_url=None,
         openapi_url=None,
     )
-    limiter = RateLimiter(
-        settings.rate_limit_per_minute, settings.rate_limit_burst, clock=monotonic
-    )
 
     @app.middleware("http")
-    async def log_and_limit(request: Request, call_next):
+    async def log_request(request: Request, call_next):
         start = monotonic()
-        caller = caller_address(request)
-        wait = None if request.url.path == "/health" else limiter.check(caller)
-        if wait is not None:
-            response: Response = _error(
-                429, "rate limit exceeded", **{"Retry-After": str(math.ceil(wait))}
-            )
-        else:
-            response = await call_next(request)
+        response = await call_next(request)
         # The path only: a query string could carry something secret. No
         # headers, so no token.
         logger.info(
@@ -207,7 +195,7 @@ def create_app(
             request.url.path,
             response.status_code,
             (monotonic() - start) * 1000,
-            caller,
+            caller_address(request),
         )
         return response
 

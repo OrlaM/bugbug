@@ -67,13 +67,6 @@ class Settings(BaseSettings):
     # each request's Host and X-Forwarded-Proto.
     public_url: str | None = None
 
-    # Per-caller limit, in requests per minute. Every agent run shares one
-    # GitHub token's limit (5,000 REST requests an hour), so one caller
-    # shouldn't be able to spend it all. In memory, so per instance.
-    rate_limit_per_minute: Annotated[int, Field(gt=0)] = 600
-    # Requests a caller may make at once before the per-minute rate applies.
-    rate_limit_burst: Annotated[int, Field(gt=0)] = 100
-
     # Refresh a minted token this long before GitHub says it expires.
     token_refresh_margin_seconds: Annotated[int, Field(ge=0)] = 300
 
