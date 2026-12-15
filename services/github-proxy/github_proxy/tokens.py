@@ -288,7 +288,7 @@ def make_token_provider(
         repos=settings.repo_names,
         client=client,
         permissions=settings.app_permissions,
-        api_url=settings.api_url,
+        api_url=str(settings.api_url),
         refresh_margin_seconds=settings.token_refresh_margin_seconds,
         clock=clock,
     )

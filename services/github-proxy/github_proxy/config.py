@@ -3,12 +3,19 @@
 Everything is ``GITHUB_PROXY_*`` except ``PORT``, which Cloud Run sets.
 """
 
-import re
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
-from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    BeforeValidator,
+    Field,
+    HttpUrl,
+    SecretStr,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 DEFAULT_REPOS = ["mozilla-mobile/firefox-ios"]
@@ -24,7 +31,22 @@ DEFAULT_APP_PERMISSIONS = {
     "pull_requests": "read",
 }
 
-_PERMISSION_NAME = re.compile(r"[a-z][a-z_]*")
+
+def _split_commas(value: object) -> object:
+    if isinstance(value, str):
+        return [item.strip() for item in value.split(",") if item.strip()]
+    return value
+
+
+def _parse_permissions(value: object) -> object:
+    if not isinstance(value, str):
+        return value
+    pairs = (item.partition(":") for item in value.split(",") if item.strip())
+    return {name.strip(): level.strip() for name, _, level in pairs}
+
+
+Repo = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")]
+PermissionName = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z_]*$")]
 
 
 class Settings(BaseSettings):
@@ -46,26 +68,29 @@ class Settings(BaseSettings):
 
     # The read-only permissions a minted token asks for, as name:read pairs,
     # comma-separated. Anything but read is refused at startup.
-    app_permissions: Annotated[dict[str, str], NoDecode] = Field(
-        default_factory=lambda: dict(DEFAULT_APP_PERMISSIONS)
-    )
+    app_permissions: Annotated[
+        dict[PermissionName, Literal["read"]],
+        NoDecode,
+        BeforeValidator(_parse_permissions),
+    ] = Field(default_factory=lambda: dict(DEFAULT_APP_PERMISSIONS), min_length=1)
 
     # Where requests go: REST (and GraphQL at <api_url>/graphql, and token
     # minting) and raw file reads. Only changed for tests, e.g. a stub GitHub
     # on a Compose network, which may be plain http.
-    api_url: str = DEFAULT_API_URL
-    raw_url: str = DEFAULT_RAW_URL
+    api_url: HttpUrl = HttpUrl(DEFAULT_API_URL)
+    raw_url: HttpUrl = HttpUrl(DEFAULT_RAW_URL)
 
-    # owner/name of every repository a minted token may read. All in one
-    # owner, because an installation token covers one account's repositories.
-    repos: Annotated[list[str], NoDecode] = Field(
-        default_factory=lambda: list(DEFAULT_REPOS)
+    # owner/name of every repository a minted token may read, comma-separated.
+    # All in one owner, because an installation token covers one account's
+    # repositories.
+    repos: Annotated[list[Repo], NoDecode, BeforeValidator(_split_commas)] = Field(
+        default_factory=lambda: list(DEFAULT_REPOS), min_length=1
     )
 
     # The proxy's own base URL as callers see it (e.g. its Cloud Run URL),
     # used to rewrite Link and Location headers. Unset, it's worked out from
     # each request's Host and X-Forwarded-Proto.
-    public_url: str | None = None
+    public_url: HttpUrl | None = None
 
     # Refresh a minted token this long before GitHub says it expires.
     token_refresh_margin_seconds: Annotated[int, Field(ge=0)] = 300
@@ -73,75 +98,15 @@ class Settings(BaseSettings):
     # GraphQL request bodies larger than this are refused unparsed.
     max_graphql_body_bytes: Annotated[int, Field(gt=0)] = 256 * 1024
 
-    @field_validator("repos", mode="before")
-    @classmethod
-    def _split_repos(cls, value: object) -> object:
-        if isinstance(value, str):
-            return [repo.strip() for repo in value.split(",") if repo.strip()]
-        return value
-
     @field_validator("repos")
     @classmethod
-    def _check_repos(cls, repos: list[str]) -> list[str]:
-        if not repos:
-            raise ValueError("at least one repository is required")
-        owners = set()
-        for repo in repos:
-            owner, sep, name = repo.partition("/")
-            if not sep or not owner or not name or "/" in name:
-                raise ValueError(f"{repo!r} isn't owner/name")
-            owners.add(owner.lower())
-        if len(owners) > 1:
+    def _one_owner(cls, repos: list[str]) -> list[str]:
+        if len({repo.partition("/")[0].lower() for repo in repos}) > 1:
             raise ValueError(
                 "every repository must have the same owner: an installation "
                 "token covers one account's repositories"
             )
         return repos
-
-    @field_validator("public_url")
-    @classmethod
-    def _strip_slash(cls, value: str | None) -> str | None:
-        return value.rstrip("/") if value else value
-
-    @field_validator("api_url", "raw_url")
-    @classmethod
-    def _check_upstream(cls, value: str) -> str:
-        parts = urlsplit(value)
-        if parts.scheme not in ("http", "https") or not parts.hostname:
-            raise ValueError(f"{value!r} isn't an http(s) URL")
-        if parts.query or parts.fragment or parts.username or parts.password:
-            raise ValueError(f"{value!r} must be a base URL, without credentials")
-        return value.rstrip("/")
-
-    @field_validator("app_permissions", mode="before")
-    @classmethod
-    def _parse_permissions(cls, value: object) -> object:
-        if not isinstance(value, str):
-            return value
-        permissions = {}
-        for item in value.split(","):
-            if not item.strip():
-                continue
-            name, sep, level = item.partition(":")
-            if not sep:
-                raise ValueError(f"{item.strip()!r} isn't name:level")
-            permissions[name.strip()] = level.strip()
-        return permissions
-
-    @field_validator("app_permissions")
-    @classmethod
-    def _check_permissions(cls, permissions: dict[str, str]) -> dict[str, str]:
-        if not permissions:
-            raise ValueError("at least one permission is required")
-        for name, level in permissions.items():
-            if not _PERMISSION_NAME.fullmatch(name):
-                raise ValueError(f"{name!r} isn't a permission name")
-            if level != "read":
-                raise ValueError(
-                    f"{name}:{level} isn't allowed: tokens are read-only, so "
-                    "every permission must be read"
-                )
-        return permissions
 
     @model_validator(mode="after")
     def _check_token_source(self) -> "Settings":

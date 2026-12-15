@@ -96,7 +96,7 @@ def caller_address(request: Request) -> str:
 
 def public_base_url(request: Request, settings: Settings) -> str:
     if settings.public_url:
-        return settings.public_url
+        return str(settings.public_url).rstrip("/")
     proto = request.headers.get("x-forwarded-proto", request.url.scheme)
     proto = proto.split(",", 1)[0].strip() or "https"
     host = request.headers.get("host") or request.url.netloc
@@ -149,11 +149,13 @@ def create_app(
     monotonic: Callable[[], float] = time.monotonic,
 ) -> FastAPI:
     settings = settings or Settings()
-    api_base = httpx.URL(settings.api_url)
-    raw_base = httpx.URL(settings.raw_url)
+    api_url = str(settings.api_url).rstrip("/")
+    raw_url = str(settings.raw_url).rstrip("/")
+    api_base = httpx.URL(api_url)
+    raw_base = httpx.URL(raw_url)
     for name, url, default in (
-        ("GITHUB_PROXY_API_URL", settings.api_url, DEFAULT_API_URL),
-        ("GITHUB_PROXY_RAW_URL", settings.raw_url, DEFAULT_RAW_URL),
+        ("GITHUB_PROXY_API_URL", api_url, DEFAULT_API_URL),
+        ("GITHUB_PROXY_RAW_URL", raw_url, DEFAULT_RAW_URL),
     ):
         if url != default:
             logger.warning("%s is overridden: forwarding to %s, not GitHub", name, url)
@@ -259,9 +261,7 @@ def create_app(
             if lower in DROPPED_RESPONSE_HEADERS:
                 continue
             if lower in ("link", "location"):
-                value = rewrite_github_urls(
-                    value, base, settings.api_url, settings.raw_url
-                )
+                value = rewrite_github_urls(value, base, api_url, raw_url)
             response.raw_headers.append((lower.encode(), value.encode("latin-1")))
         return response
 
