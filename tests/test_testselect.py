@@ -767,8 +767,17 @@ def test_select_configs(
         1.0,
     )
     assert len(result) == 2
-    assert set(result["group1"]) == {"linux2404-64/opt", "linux2404-64-asan/debug"}
-    assert set(result["group3"]) == {"windows10/debug", "linux2404-64/opt"}
+    # Both solutions have the same cost.
+    assert {group: set(configs) for group, configs in result.items()} in (
+        {
+            "group1": {"linux2404-64/opt", "linux2404-64-asan/debug"},
+            "group3": {"windows10/debug", "linux2404-64/opt"},
+        },
+        {
+            "group1": {"windows10/debug", "linux2404-64-asan/debug"},
+            "group3": {"windows10/debug", "linux2404-64-asan/debug"},
+        },
+    )
 
     result = testselect.select_configs(
         {"group2": 0.0, "group3": 0.0},
@@ -1143,7 +1152,13 @@ def test_train_end_to_end(monkeypatch, tmp_path, model_class, runnables) -> None
     monkeypatch.setattr(
         testselect.test_scheduling,
         "get_push_data",
-        lambda granularity: (lambda: iter(push_data), len(push_data), ()),
+        lambda granularity: (
+            lambda revs=None: (
+                push for push in push_data if revs is None or push[0][0] in revs
+            ),
+            len(push_data),
+            (),
+        ),
     )
 
     # The past failures DB, whose push number is used to find the past failures of each test push.

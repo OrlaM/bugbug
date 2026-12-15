@@ -29,10 +29,12 @@ dependencies = [
     "sendgrid>=6.12.5",
     "markdown2>=2.4.0",
     "python-multipart>=0.0.9",
+    "bugzilla-client",
     "hackbot-client",
     "lando-client",
     "moz-phabricator-client",
     "moz-testrail-client",
+    "google-cloud-batch>=0.17.0",
 ]
 
 [project.optional-dependencies]
@@ -45,6 +47,7 @@ dev = [
 ]
 
 [tool.uv.sources]
+bugzilla-client = { workspace = true }
 hackbot-client = { workspace = true }
 hackbot-runtime = { workspace = true }
 lando-client = { workspace = true }

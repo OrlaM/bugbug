@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 from collections import defaultdict
+from compression import zstd
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Any, Collection, Sequence
@@ -17,7 +18,6 @@ from urllib.parse import urlparse
 import hglib
 import orjson
 import requests
-import zstandard
 from redis import Redis
 from urllib3.util.retry import Retry
 
@@ -25,6 +25,7 @@ from bugbug import (
     bugzilla,
     build_platforms,
     db,
+    profiling,
     repository,
     test_scheduling,
     test_scheduling_features,
@@ -68,8 +69,13 @@ redis = Redis(
 )
 
 
+@profiling.marker("Model", "load {name}")
+def _load_model(name: str) -> Model:
+    return Model.load(f"{name}model")
+
+
 MODEL_CACHE: ReadthroughTTLCache[str, Model] = ReadthroughTTLCache(
-    timedelta(hours=1), lambda m: Model.load(f"{m}model")
+    timedelta(hours=1), _load_model
 )
 MODEL_CACHE.start_ttl_thread()
 
@@ -108,9 +114,8 @@ class RiskCalibrations:
 
 RISK_CALIBRATIONS = RiskCalibrations(timedelta(hours=6))
 
-cctx = zstandard.ZstdCompressor(level=10)
 
-
+@profiling.marker("Redis", "set {key}")
 def setkey(
     key: str,
     value: bytes,
@@ -119,7 +124,7 @@ def setkey(
 ) -> None:
     LOGGER.debug("Storing data at %s: %r", key, value)
     if compress:
-        value = cctx.compress(value)
+        value = zstd.compress(value, level=10)
     redis.set(key, value, ex=expiration)
 
 
@@ -430,7 +435,7 @@ def classify_perf_regression(branch: str, rev: str) -> str:
     # so we classify one at a time to keep memory flat.
     extra_data = model.get_extra_data()
     calibration = RISK_CALIBRATIONS.get(extra_data.get("model_version"))
-    for (index, _), patch in zip(to_score, patches):
+    for (index, _), patch in zip(to_score, patches, strict=True):
         commit = commits[index]
         commit.update(score_patch(model, patch))
         commit["raw_risk_score"] = commit["risk_score"]
@@ -471,6 +476,7 @@ def classify_perf_regression(branch: str, rev: str) -> str:
     return "OK"
 
 
+@profiling.marker("Mining", "get the commits")
 def _get_commits(
     revs: Sequence[bytes],
     branch: str | None,
@@ -608,7 +614,7 @@ def classify_commits(model_name: str, branch: str, revs: Sequence[str]) -> str:
         indexes = probs.argmax(axis=-1)
         classes = model.le.inverse_transform(indexes)
         for commit, prob, index, class_ in zip(
-            to_score, probs.tolist(), indexes.tolist(), classes.tolist()
+            to_score, probs.tolist(), indexes.tolist(), classes.tolist(), strict=True
         ):
             results[commit["node"]] = {
                 "prob": prob,
@@ -750,6 +756,7 @@ def get_live_config_candidates() -> dict[str, list[str]]:
 
 
 @lru_cache(maxsize=None)
+@profiling.marker("Selection", "load the index of the built files")
 def get_build_platforms() -> build_platforms.BuildPlatforms | None:
     try:
         with open("build_platforms.json", "rb") as f:
@@ -779,6 +786,7 @@ def filter_tasks_by_platforms(
     }
 
 
+@profiling.marker("Config selection", "select the configs of a confidence level")
 def select_configs(
     groups: dict[str, float],
     modified_paths: list[str],
@@ -830,6 +838,7 @@ def _pull_base_revision(hg_base_rev: str) -> None:
         repository.pull(REPO_DIR, "integration/autoland", hg_base_rev)
 
 
+@profiling.marker("git", "import the push")
 def _import_git_push(repo: str, rev: str) -> list[bytes]:
     """Import the commits of a push to a git try repository into the local repository.
 
@@ -1066,7 +1075,7 @@ def _get_recent_failures(
             response.raise_for_status()
             data = response.json()
             for values in data["results"]:
-                job = dict(zip(data["job_property_names"], values))
+                job = dict(zip(data["job_property_names"], values, strict=True))
                 if job["failure_classification_id"] in IGNORED_CLASSIFICATION_IDS:
                     ignored_jobs += 1
                     continue
@@ -1357,5 +1366,6 @@ def _analyze_patch(
         "known_tasks": known_tasks,
         "confidence_thresholds": confidence_thresholds,
     }
+    timer.done("Finding the task labels of the configs")
 
     return data

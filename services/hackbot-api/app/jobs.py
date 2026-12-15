@@ -99,4 +99,9 @@ async def get_execution_status(execution_name: str | None) -> ExecutionStatus:
     if execution_name is None:
         return ExecutionStatus.unknown
 
+    # Imported here: app.batch uses ExecutionStatus from this module.
+    from app import batch
+
+    if batch.is_batch_job(execution_name):
+        return await batch.get_status(execution_name)
     return await asyncio.to_thread(_execution_status_sync, execution_name)

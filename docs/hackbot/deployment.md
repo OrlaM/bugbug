@@ -39,10 +39,71 @@ copied into the image's working directory, where the runtime discovers it.
 Registering the agent in `AGENT_REGISTRY` requires the Job to exist under the `job_name`
 given there.
 
-The Job's infrastructure is declared in the agent's own `hackbot.toml`, under `[deploy]`
-(runtime, sizing, broker, workspace and secrets), and applied by Terraform in
-mozilla/webservices-infra. Images ship separately and never need an infra PR. See
-[tools/hackbot-deploy](../../tools/hackbot-deploy/README.md).
+The agent's infrastructure is declared in its own `hackbot.toml`, under `[deploy]`, and
+applied by Terraform in mozilla/webservices-infra. `[deploy]` holds the agent's secrets and
+one or more **runners** (`[[deploy.runner]]`), the places a run can execute, each with its
+own runtime, sizing, timeout, workspace and broker. Every agent has a runner called
+`default`, whose Job is the `hackbot-agent-<name>` above; another `cloud_run_job` runner gets
+the Job `hackbot-agent-<name>--<runner>`. Images ship separately and never need an infra PR;
+one build serves every runner. See [tools/hackbot-deploy](../../tools/hackbot-deploy/README.md).
+
+## Cloud Batch runners
+
+A `cloud_batch` runner runs each job on its own VM, discarded after the run. The same two
+containers run as Batch runnables: the broker as a background runnable, then the agent.
+What follows was measured in hackbot-dev (us-west1, n2-standard-8, December 2026) with an
+Android emulator in the agent container.
+
+What infra provides (the template and job spec per runner, the rest shared):
+
+- An instance template, `hackbot-agent-<agent>--<runner><suffix>`, with the runner's
+  `machine_type`, nested virtualization when `nested_virtualization = true`, the subnet
+  and no external IP. The stock `batch-debian-12-official` image is enough for `/dev/kvm`;
+  `host_image` is only for a custom image later.
+- The agent account (`hackbot-agent-job`) as the VM's service account, as on Cloud Run, so
+  federation to model providers works unchanged. It gains `roles/logging.logWriter`,
+  `roles/batch.agentReporter` and `roles/serviceusage.serviceUsageConsumer` (without it,
+  Batch can't send notifications), and read on the image repository: a Batch VM pulls
+  images as it, where Cloud Run pulls as its service agent. It already reads the agent's
+  and broker's secrets.
+- A VPC subnet with Private Google Access, since the VMs get no external IP, and Cloud NAT
+  for everything else the containers reach on the internet.
+- A Pub/Sub topic for job state changes, which the Batch service agent (created by infra,
+  since Google only creates it on first use) can publish to, with a push subscription to
+  hackbot-api's `/internal/events/batch-job-state-changed`.
+- The runner's **job spec** in the registry bucket, `batch/<agent>--<runner>.json`: a Batch
+  `Job` (camelCase JSON, as the API takes it) with everything but the run's own parts:
+  - one task group, `taskCount` 1, `maxRetryCount` 0, `maxRunDuration` the runner's
+    `timeout_seconds` (`"7200s"`), and `computeResource` the VM's size (Batch's default is
+    2 vCPU and 2000 MiB);
+  - a `broker` runnable (when the runner has a broker), `background: true`, then an `agent`
+    one, each with its shared environment and `secretVariables`, and no image;
+  - `--network=host` on both containers (by default each gets its own network namespace,
+    and the agent can't reach the broker on localhost), and `--device=/dev/kvm` on the
+    agent only with nested virtualization (without it, the container doesn't start and the
+    job fails within seconds);
+  - `allocationPolicy` naming the instance template and its service account (Batch refuses
+    a job whose account differs from the template's), and `logsPolicy` to Cloud Logging;
+  - a `JOB_STATE_CHANGED` notification to the topic.
+- For hackbot-api's account: `roles/batch.jobsEditor`, `roles/iam.serviceAccountUser` on
+  the agent account, and read access to the registry bucket.
+
+What hackbot-api adds when it submits a job (see [api.md](api.md#cloud-batch-runs)): the
+images from the agent's deployment record, the run's environment on the `agent` runnable,
+and labels. It refuses a run with an input over 100 KiB: each variable becomes a single
+`docker run` argument, and Linux refuses longer ones (a 256 KB variable failed in the spike,
+and a 4 MB one left the job in SCHEDULED indefinitely). It matches notifications to runs by
+job id, since their `JobName` uses the project number.
+
+The agent waits for the broker to come up, since Batch starts the next runnable without
+waiting for the background one to be ready (about 2 seconds in the spike).
+
+Timing: about 2.5 to 3 minutes from submitting the job to the agent running, mostly VM boot
+and the image pull (64 seconds for a 5.2 GB image). The Android emulator then boots in
+about 40 seconds.
+
+Batch logs the full `docker run` command it builds, with secret and env values; see
+[security.md](security.md#cloud-batch-runners).
 
 ## Environments
 

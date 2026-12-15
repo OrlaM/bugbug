@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import multiprocessing as mp
+import multiprocessing.util
 import os
 import pickle
 import re
@@ -24,7 +25,7 @@ import sys
 import threading
 from datetime import datetime
 from functools import lru_cache
-from typing import Collection, Iterable, Iterator, NamedTuple, NewType, Set, Union
+from typing import Collection, Iterable, Iterator, NamedTuple, NewType, Set
 
 import hglib
 import lmdb
@@ -35,7 +36,7 @@ import tenacity
 from dateutil.relativedelta import relativedelta
 from tqdm import tqdm
 
-from bugbug import db, rust_code_analysis_server, utils
+from bugbug import db, profiling, rust_code_analysis_server, utils
 from bugbug.utils import LMDBDict, zstd_decompress
 
 logger = logging.getLogger(__name__)
@@ -55,7 +56,7 @@ db.register(
     utils.lazy_index_url(
         "project.bugbug.data_commits.latest/artifacts/public/commits.json.zst"
     ),
-    25,
+    26,
     [COMMIT_EXPERIENCES_DB],
 )
 
@@ -394,6 +395,7 @@ def _parse_commit_line(line: bytes) -> tuple[bytes, int | None]:
     return commit["node"].encode("ascii"), commit.get("bug_id")
 
 
+@profiling.marker("Commits DB", "update the index")
 def _update_commits_index(index: LMDBDict) -> None:
     # The offset in the DB of the start of `pending`, the part of the DB read but not indexed yet.
     pos = int(bytes(index.get(COMMITS_INDEX_SIZE_KEY, b"0")))
@@ -433,6 +435,7 @@ def update_commits_index() -> None:
         index.close()
 
 
+@profiling.marker("Commits DB", "find the offsets")
 def _get_commits_offsets(nodes: Iterable[str]) -> dict[str, int]:
     """Return the offsets in the commits DB of the commits among `nodes` which are in it.
 
@@ -511,10 +514,14 @@ def get_revision_id(commit: CommitDict) -> int | None:
 
 
 def _init_process(repo_dir: str) -> None:
-    global HG, REPO_DIR
+    global HG, REPO_DIR, code_analysis_server
     REPO_DIR = repo_dir
     HG = hglib.open(REPO_DIR)
     get_component_mapping()
+    # Each process has its own server, so that its requests don't wait for the analyses
+    # of other processes, and it can restart the server when it crashes.
+    code_analysis_server = rust_code_analysis_server.RustCodeAnalysisServer(1)
+    multiprocessing.util.Finalize(None, code_analysis_server.terminate, exitpriority=0)
 
 
 def _init_thread(repo_dir: str) -> None:
@@ -1136,7 +1143,8 @@ def hg_log(
         rev=revs,
         branch=branch,
     )
-    x = hg.rawcommand(args)
+    with profiling.marker("hg", f"log {len(revs)} revisions"):
+        x = hg.rawcommand(args)
     out = x.split(b"\x00")[:-1]
 
     commits = []
@@ -1299,6 +1307,7 @@ class Experiences:
             self.mem_experiences[key] = value
 
 
+@profiling.marker("Mining", "calculate experiences")
 def calculate_experiences(
     commits: Collection[Commit], first_pushdate: datetime, save: bool = True
 ) -> None:
@@ -1347,28 +1356,39 @@ def _calculate_experiences(
         return f"{exp_type}${commit_type}${item}"
 
     def get_experience(
-        exp_type: str, commit_type: str, item: str, day: int, default: Union[int, tuple]
+        exp_type: str, commit_type: str, item: str, day: int
     ) -> utils.ExpQueue:
         key = get_key(exp_type, commit_type, item)
         try:
             return experiences[key]
         except KeyError:
-            queue = utils.ExpQueue(day, EXPERIENCE_TIMESPAN + 1, default)
+            queue = utils.ExpQueue(day, EXPERIENCE_TIMESPAN + 1, 0)
             experiences[key] = queue
             return queue
+
+    def get_complex_experience(
+        exp_type: str, commit_type: str, item: str, day: int
+    ) -> utils.ExpCommits:
+        key = get_key(exp_type, commit_type, item)
+        try:
+            return experiences[key]
+        except KeyError:
+            exp_commits = utils.ExpCommits(day, EXPERIENCE_TIMESPAN + 1)
+            experiences[key] = exp_commits
+            return exp_commits
 
     def update_experiences(
         experience_type: str, day: int, items: Collection[str]
     ) -> None:
         for commit_type in ("", "backout"):
             exp_queues = tuple(
-                get_experience(experience_type, commit_type, item, day, 0)
+                get_experience(experience_type, commit_type, item, day)
                 for item in items
             )
             total_exps = tuple(exp_queues[i][day] for i in range(len(items)))
             timespan_exps = tuple(
                 exp - exp_queues[i][day - EXPERIENCE_TIMESPAN]
-                for exp, i in zip(total_exps, range(len(items)))
+                for exp, i in zip(total_exps, range(len(items)), strict=True)
             )
 
             total_exps_sum = sum(total_exps)
@@ -1405,57 +1425,47 @@ def _calculate_experiences(
         experience_type: str, day: int, items: Collection[str]
     ) -> None:
         for commit_type in ("", "backout"):
-            exp_queues = tuple(
-                get_experience(experience_type, commit_type, item, day, tuple())
+            exp_commits = tuple(
+                get_complex_experience(experience_type, commit_type, item, day)
                 for item in items
             )
-            all_commit_lists = tuple(exp_queues[i][day] for i in range(len(items)))
-            before_commit_lists = tuple(
-                exp_queues[i][day - EXPERIENCE_TIMESPAN] for i in range(len(items))
-            )
-            timespan_commit_lists = tuple(
-                commit_list[len(before_commit_list) :]
-                for commit_list, before_commit_list in zip(
-                    all_commit_lists, before_commit_lists
-                )
+            all_counts = tuple(c.counts[day] for c in exp_commits)
+            before_counts = tuple(
+                c.counts[day - EXPERIENCE_TIMESPAN] for c in exp_commits
             )
 
-            all_commits = set(sum(all_commit_lists, tuple()))
-            timespan_commits = set(sum(timespan_commit_lists, tuple()))
+            timespan_counts = tuple(
+                count - before_count
+                for count, before_count in zip(all_counts, before_counts, strict=True)
+            )
+
+            all_commits = set().union(
+                *(c.commits[:count] for c, count in zip(exp_commits, all_counts))
+            )
+            timespan_commits = set().union(
+                *(
+                    c.commits[before_count:count]
+                    for c, before_count, count in zip(
+                        exp_commits, before_counts, all_counts
+                    )
+                )
+            )
 
             commit.set_experience(
                 experience_type,
                 commit_type,
                 "total",
                 len(all_commits),
-                max(
-                    (len(all_commit_list) for all_commit_list in all_commit_lists),
-                    default=0,
-                ),
-                min(
-                    (len(all_commit_list) for all_commit_list in all_commit_lists),
-                    default=0,
-                ),
+                max(all_counts, default=0),
+                min(all_counts, default=0),
             )
             commit.set_experience(
                 experience_type,
                 commit_type,
                 EXPERIENCE_TIMESPAN_TEXT,
                 len(timespan_commits),
-                max(
-                    (
-                        len(timespan_commit_list)
-                        for timespan_commit_list in timespan_commit_lists
-                    ),
-                    default=0,
-                ),
-                min(
-                    (
-                        len(timespan_commit_list)
-                        for timespan_commit_list in timespan_commit_lists
-                    ),
-                    default=0,
-                ),
+                max(timespan_counts, default=0),
+                min(timespan_counts, default=0),
             )
 
             # We don't want to consider backed out commits when calculating normal experiences.
@@ -1465,8 +1475,8 @@ def _calculate_experiences(
                 or commit_type == "backout"
                 and commit.backedoutby
             ):
-                for i in range(len(items)):
-                    exp_queues[i][day] = all_commit_lists[i] + (commit.node,)
+                for c in exp_commits:
+                    c.append(day, commit.node)
 
     for commit in tqdm(commits):
         # The push date is unreliable, e.g. 4d0e3037210dd03bdb21964a6a8c2e201c45794b was pushed after
@@ -1505,10 +1515,33 @@ def _calculate_experiences(
 
 
 def get_ignore_revs(hg: hglib.client, repo_dir: str) -> set[str]:
-    ignore_revs_content = hg.cat(
-        [os.path.join(repo_dir, ".hg-annotate-ignore-revs").encode("ascii")],
-        rev=b"default",
-    ).decode("utf-8")
+    """Get the revisions in .hg-annotate-ignore-revs on the default branch.
+
+    Reading the file reads the manifest of the revision, which takes seconds on mozilla-central
+    (its delta chains are very long), while finding the last revision modifying it is fast: the
+    file is only read again when it changed.
+    """
+    path = os.path.join(repo_dir, ".hg-annotate-ignore-revs")
+    with profiling.marker("hg", "find the last change of .hg-annotate-ignore-revs"):
+        last_rev = hg.rawcommand(
+            hglib.util.cmdbuilder(
+                b"log", rev=f'last(filelog("{path}") and ::default)', template="{node}"
+            )
+        )
+    return _read_ignore_revs(repo_dir, last_rev)
+
+
+@lru_cache(maxsize=1)
+def _read_ignore_revs(repo_dir: str, last_rev: bytes) -> set[str]:
+    # `last_rev` (the last revision modifying the file) is only used as the cache key.
+    with (
+        hglib.open(repo_dir) as hg,
+        profiling.marker("hg", "cat .hg-annotate-ignore-revs"),
+    ):
+        ignore_revs_content = hg.cat(
+            [os.path.join(repo_dir, ".hg-annotate-ignore-revs").encode("ascii")],
+            rev=b"default",
+        ).decode("utf-8")
     return set(line[:40] for line in ignore_revs_content.splitlines())
 
 
@@ -1574,6 +1607,7 @@ def close_coverage_mapping() -> None:
     commit_to_coverage = None
 
 
+@profiling.marker("Mining", "set the coverage")
 def set_commit_coverage(commits: Iterable[CommitDict]) -> None:
     commit_to_coverage = get_coverage_mapping(True)
 
@@ -1680,6 +1714,7 @@ def hg_log_multi(
 
 
 @lru_cache(maxsize=None)
+@profiling.marker("Mining", "first pushdate")
 def get_first_pushdate(repo_dir):
     with hglib.open(repo_dir) as hg:
         commits = hg_log(hg, [b"0"])
@@ -1727,11 +1762,12 @@ def download_commits(
         # we'll pay the cost of starting multiple threads for nothing.
         use_single_process = len(revs) < threads_num
 
-        if not use_single_process:
-            logger.info("Using %d processes...", os.cpu_count())
-            commits = hg_log_multi(repo_dir, revs, branch)
-        else:
-            commits = hg_log(hg, revs, branch)
+        with profiling.marker("Mining", f"log {len(revs)} revisions"):
+            if not use_single_process:
+                logger.info("Using %d processes...", os.cpu_count())
+                commits = hg_log_multi(repo_dir, revs, branch)
+            else:
+                commits = hg_log(hg, revs, branch)
 
         set_commits_to_ignore(hg, repo_dir, commits)
 
@@ -1742,8 +1778,6 @@ def download_commits(
         global code_analysis_server
 
         if not use_single_process:
-            code_analysis_server = rust_code_analysis_server.RustCodeAnalysisServer()
-
             with concurrent.futures.ProcessPoolExecutor(
                 initializer=_init_process,
                 initargs=(repo_dir,),
@@ -1757,22 +1791,29 @@ def download_commits(
                 #   first commit of each chunk pays for rebuilding the manifest);
                 # - with several chunks per process, idle processes can pick up the remaining
                 #   chunks when some ranges contain slower commits.
-                chunksize = max(
-                    8, min(64, math.ceil(commits_num / ((cpu_count or 1) * 4)))
-                )
-                commits_iter = executor.map(_transform, commits, chunksize=chunksize)
-                commits_iter = tqdm(commits_iter, total=commits_num)
-                commits = tuple(commits_iter)
+                # The commits are split evenly in up to 4 rounds of chunks (of at least 8
+                # commits when possible): e.g. 17 chunks for 16 processes would take two
+                # rounds, but the second one would only use one process.
+                processes = cpu_count or 1
+                rounds = max(1, min(4, commits_num // (processes * 8)))
+                chunksize = min(64, math.ceil(commits_num / (processes * rounds)))
+                with profiling.marker("Mining", f"transform {commits_num} commits"):
+                    commits_iter = executor.map(
+                        _transform, commits, chunksize=chunksize
+                    )
+                    commits_iter = tqdm(commits_iter, total=commits_num)
+                    commits = tuple(commits_iter)
         else:
             code_analysis_server = rust_code_analysis_server.RustCodeAnalysisServer(1)
 
             get_component_mapping()
 
-            commits = tuple(transform(hg, repo_dir, c) for c in tqdm(commits))
+            with profiling.marker("Mining", f"transform {commits_num} commits"):
+                commits = tuple(transform(hg, repo_dir, c) for c in tqdm(commits))
 
             close_component_mapping()
 
-    code_analysis_server.terminate()
+            code_analysis_server.terminate()
 
     logger.info("Calculating experiences...")
     calculate_experiences(commits, first_pushdate, save)
@@ -1810,7 +1851,8 @@ def get_backsout(hg: hglib.client, revs: list[bytes]) -> dict[str, list[str]]:
         no_merges=True,
         rev=revs,
     )
-    out = hg.rawcommand(args).split(b"\x00")[:-1]
+    with profiling.marker("hg", f"log backsoutnodes of {len(revs)} revisions"):
+        out = hg.rawcommand(args).split(b"\x00")[:-1]
 
     return {
         node.decode("ascii"): list(set(backsout.decode("ascii").split(" ")))
@@ -1833,7 +1875,8 @@ def get_backedoutby(hg: hglib.client, revs: list[bytes]) -> dict[str, str]:
         template="{node}\\0{backedoutby}\\0",
         rev=revs,
     )
-    out = hg.rawcommand(args).split(b"\x00")[:-1]
+    with profiling.marker("hg", f"log backedoutby of {len(revs)} revisions"):
+        out = hg.rawcommand(args).split(b"\x00")[:-1]
 
     return {
         node.decode("ascii"): backedoutby.decode("ascii")
@@ -1978,7 +2021,8 @@ def clone(
         # Pull, to retrieve the new changesets and their pushes.
         with hglib.open(repo_dir) as hg:
             logger.info("Pulling %s", repo_dir)
-            hg.pull(update=update)
+            with profiling.marker("hg", f"pull {repo_dir}"):
+                hg.pull(update=update)
             logger.info("%s pulled", repo_dir)
 
         return
@@ -2001,9 +2045,10 @@ def clone(
         noupdate=not update,
         config=b"mozext.disable_local_database=true",
     )
-    subprocess.run(cmd, check=True)
+    with profiling.marker("hg", f"robustcheckout {url}"):
+        subprocess.run(cmd, check=True)
 
-    with hglib.open(repo_dir) as hg:
+    with hglib.open(repo_dir) as hg, profiling.marker("hg", f"pull {repo_dir}"):
         hg.pull(update=update)
 
     logger.info("%s cloned", repo_dir)
@@ -2011,7 +2056,7 @@ def clone(
 
 def has_revision(repo_dir: str, revision: str) -> bool:
     """Whether a revision is in a local repository."""
-    with hglib.open(repo_dir) as hg:
+    with hglib.open(repo_dir) as hg, profiling.marker("hg", f"log -r {revision}"):
         try:
             hg.log(revrange=revision.encode("ascii"))
         except hglib.error.CommandError:
@@ -2039,14 +2084,15 @@ def pull(repo_dir: str, branch: str, revision: str, update: bool = False) -> Non
             debug=True,
         )
 
-        p = subprocess.Popen(cmd, cwd=repo_dir)
+        with profiling.marker("hg", f"pull -r {revision} {branch}"):
+            p = subprocess.Popen(cmd, cwd=repo_dir)
 
-        try:
-            p.wait(timeout=180)
-        except subprocess.TimeoutExpired:
-            p.terminate()
-            p.wait()
-            raise
+            try:
+                p.wait(timeout=180)
+            except subprocess.TimeoutExpired:
+                p.terminate()
+                p.wait()
+                raise
 
         if p.returncode != 0:
             raise RuntimeError(
@@ -2072,7 +2118,10 @@ def get_stack(repo_dir: str, branch: str, rev: str) -> list[bytes]:
     if branch != "try" or not re.fullmatch(r"[0-9a-f]{40}", rev):
         return utils.get_hgmo_stack(branch, rev)
 
-    with hglib.open(repo_dir) as hg:
+    with (
+        hglib.open(repo_dir) as hg,
+        profiling.marker("hg", f"log -r automationrelevant({rev})"),
+    ):
         changesets = json.loads(
             hg.rawcommand(
                 hglib.util.cmdbuilder(

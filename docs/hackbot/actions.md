@@ -35,24 +35,24 @@ record in its `config.py` and passes them to `actions_server_for`, which builds 
 carrying only those. `bug-fix`, for instance, allows `phabricator.submit_patch` on a fresh
 triage run but swaps it for `phabricator.update_patch` on a follow-up.
 
-| Action type                  | Records the intent to…                     | Params                                                          |
-| ---------------------------- | ------------------------------------------ | --------------------------------------------------------------- |
-| `bugzilla.update_bug`        | Change a bug's fields                      | `bug_id`, `changes`                                             |
-| `bugzilla.add_comment`       | Comment on a bug                           | `bug_id`, `text`, `is_private`                                  |
-| `bugzilla.add_attachment`    | Attach a file to a bug                     | `bug_id`, + a `file` attachment                                 |
-| `bugzilla.create_bug`        | File a new bug                             | the new bug's fields, `ref`                                     |
-| `phabricator.submit_patch`   | Deliver a fix as a **new** revision        | `bug_id`, `title`, `summary`, `test_plan`, `parent_revision_id` |
-| `phabricator.update_patch`   | Add a new diff to an **existing** revision | `revision_id`, `title`, `summary`, `test_plan`                  |
-| `phabricator.add_comment`    | Reply on a revision without changing code  | `revision_id`, `text`                                           |
-| `github.add_comment`         | Comment on a pull request conversation     | `repo`, `pull_number`, `text`                                   |
-| `github.add_inline_comments` | Review a pull request with inline comments | `repo`, `pull_number`, `comments`, `summary`                    |
-| `github.submit_patch`        | Deliver a fix as a **new** pull request    | `title`, `body`                                                 |
-| `testrail.submit_test_plan`  | Submit a generated test plan to TestRail   | the validated feature + test cases                              |
-| `slack.post_message`         | Post a message to Slack                    | `channel`, `text`                                               |
-| `email.send`                 | Email a report about the run               | `to`, `subject`, `body_markdown`                                |
-| `feedback.report_problem`    | Report a problem to the Hackbot developers | `severity`, `title`, `message`                                  |
-| `agents.start_run`           | Start another agent on this run's output   | `agent`                                                         |
-| `repo.backout`               | Back out a landed commit                   | `repo_name`, `commit`                                           |
+| Action type                  | Records the intent to…                     | Params                                                                       |
+| ---------------------------- | ------------------------------------------ | ---------------------------------------------------------------------------- |
+| `bugzilla.update_bug`        | Change a bug's fields                      | `bug_id`, `changes`                                                          |
+| `bugzilla.add_comment`       | Comment on a bug                           | `bug_id`, `text`, `is_private`                                               |
+| `bugzilla.add_attachment`    | Attach a file to a bug                     | `bug_id`, + a `file` attachment                                              |
+| `bugzilla.create_bug`        | File a new bug                             | the new bug's fields, `ref`                                                  |
+| `phabricator.submit_patch`   | Deliver a fix as a **new** revision        | `bug_id`, `title`, `summary`, `test_plan`, `parent_revision_id`, `reviewers` |
+| `phabricator.update_patch`   | Add a new diff to an **existing** revision | `revision_id`, `title`, `summary`, `test_plan`                               |
+| `phabricator.add_comment`    | Reply on a revision without changing code  | `revision_id`, `text`                                                        |
+| `github.add_comment`         | Comment on a pull request conversation     | `repo`, `pull_number`, `text`                                                |
+| `github.add_inline_comments` | Review a pull request with inline comments | `repo`, `pull_number`, `comments`, `summary`                                 |
+| `github.submit_patch`        | Deliver a fix as a **new** pull request    | `title`, `body`                                                              |
+| `testrail.submit_test_plan`  | Submit a generated test plan to TestRail   | the validated feature + test cases                                           |
+| `slack.post_message`         | Post a message to Slack                    | `channel`, `text`                                                            |
+| `email.send`                 | Email a report about the run               | `to`, `subject`, `body_markdown`                                             |
+| `feedback.report_problem`    | Report a problem to the Hackbot developers | `severity`, `title`, `message`                                               |
+| `agents.start_run`           | Start another agent on this run's output   | `agent`, optionally `bug_id`                                                 |
+| `repo.backout`               | Back out a landed commit                   | `repo_name`, `commit`                                                        |
 
 All but `testrail.submit_test_plan` take a **`reasoning`** argument — a free-text audit trail
 stored on the action and shown in the UI beside the proposed change. Each tool returns the
@@ -180,6 +180,13 @@ The handler starts the named agent with `{"parent_run_id": <this run>}`
 agent that accepts a parent declares a `parent_run_id` input; the API then checks the parent
 exists and has succeeded, and passes signed download URLs for its artifacts, which the
 runtime fetches before `main()` — see [runtime.md](runtime.md#chained-runs).
+
+An agent that works from a Bugzilla bug, not from a parent run, is started by also recording
+`bug_id`, which the handler adds to those inputs. `bug-fix` is one: it declares `bug_id` and
+no `parent_run_id`, so it starts as it would from the API, with the bug alone. Its run keeps
+`parent-<run id>` as its dedupe key, which is what ties it back to the run that started it.
+Nothing else crosses over, so a run that wants `bug-fix` to start from its analysis posts it
+on the bug first, as `perf-fix-scout` does: an earlier action is applied before a later one.
 
 ## Cross-action references
 

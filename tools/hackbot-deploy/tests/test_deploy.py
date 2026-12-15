@@ -15,6 +15,8 @@ from hackbot_deploy.deploy import (
 
 DEV, STAGE = ENVIRONMENTS["dev"], ENVIRONMENTS["stage"]
 REPO = "us-docker.pkg.dev/moz-fx-hackbot-prod/hackbot-prod"
+# The runner a test agent gets unless the test says otherwise.
+DEFAULT_WITH_BROKER = {"name": "default", "runtime": "cloud_run_job", "broker": {}}
 
 
 def image(name: str, n: int) -> str:
@@ -42,9 +44,11 @@ class FakeCloud:
         applied: str,
         compatible: list[str] | None = None,
         images: dict[str, str] | None = None,
+        runners: list[dict[str, Any]] | None = None,
     ) -> None:
+        # Without runners, a default Cloud Run runner with a broker.
         entry: dict[str, Any] = {
-            "runtime": "cloud_run_job",
+            "runner": runners or [DEFAULT_WITH_BROKER],
             "applied": applied,
             "compatible": compatible or [applied],
         }
@@ -59,8 +63,9 @@ class FakeCloud:
         agent: str,
         containers: list[str],
         label: str | None = None,
+        runner: str = "default",
     ) -> None:
-        self.jobs[env.job_name(agent)] = {
+        self.jobs[env.job_name(agent, runner)] = {
             "labels": {deploy.JOB_LABEL_CONFIG_HASH: label} if label else {},
             "template": {
                 "template": {
@@ -481,7 +486,11 @@ def test_deployables_are_named_by_their_path() -> None:
 
 def test_deployables_are_discovered(tmp_path) -> None:
     for name, table in (
-        ("a", "[deploy]\nruntime = 'cloud_run_job'\ncpu = '1'\nmemory = '1Gi'\n"),
+        (
+            "a",
+            "[[deploy.runner]]\nname = 'default'\nruntime = 'cloud_run_job'\n"
+            "cpu = '1'\nmemory = '1Gi'\n",
+        ),
         ("draft", ""),
     ):
         (tmp_path / "agents" / name).mkdir(parents=True)
@@ -883,9 +892,12 @@ def test_waiting_gives_up_after_the_timeout() -> None:
 def write_agent(root, agent: str, version: str, broker: bool = False) -> None:
     (root / "agents" / agent).mkdir(parents=True)
     (root / "agents" / agent / "VERSION").write_text(f"{version}\n")
-    table = '[deploy]\nruntime = "cloud_run_job"\ncpu = "1"\nmemory = "1Gi"\n'
+    table = (
+        '[[deploy.runner]]\nname = "default"\nruntime = "cloud_run_job"\n'
+        'cpu = "1"\nmemory = "1Gi"\n'
+    )
     if broker:
-        table += "[deploy.broker]\n"
+        table += "[deploy.runner.broker]\n"
     (root / "agents" / agent / "hackbot.toml").write_text(table)
 
 
@@ -1166,3 +1178,172 @@ def test_the_workflow_list_starts_with_all(tmp_path) -> None:
         "- all\n          - agents/bug-fix\n          - services/hackbot-ui\n"
         in workflow.read_text()
     )
+
+
+# --- Runners -----------------------------------------------------------------
+
+DEFAULT = {"name": "default", "runtime": "cloud_run_job", "cpu": "6", "memory": "24Gi"}
+ANDROID = {"name": "android", "runtime": "cloud_batch", "machine_type": "n2-standard-8"}
+
+
+def runner_cloud(*runners: dict[str, Any], jobs: dict[str, list[str]]) -> FakeCloud:
+    """Repro with ``runners`` applied at h1, and a Job for each name in ``jobs``."""
+    fake = FakeCloud()
+    fake.apply(DEV, "repro", "h1", runners=list(runners))
+    for runner, containers in jobs.items():
+        fake.job(DEV, "repro", containers, label="h1", runner=runner)
+    return fake
+
+
+def repro_images(cloud: FakeCloud, n: int, *containers: str) -> dict[str, str]:
+    return {c: cloud.build(image(f"repro-{c}", n), "h1") for c in containers}
+
+
+def test_a_runner_job_name_adds_the_runner() -> None:
+    assert DEV.job_name("repro", "default") == "hackbot-agent-repro-dev"
+    assert DEV.job_name("repro", "big") == "hackbot-agent-repro--big-dev"
+    assert ENVIRONMENTS["prod"].job_name("repro", "big") == "hackbot-agent-repro--big"
+
+
+def test_a_batch_runner_is_deployed_by_the_record() -> None:
+    broker = {"cpu": "1", "memory": "512Mi"}
+    cloud = runner_cloud(
+        {**DEFAULT, "broker": broker},
+        {**ANDROID, "broker": {}},
+        jobs={"default": ["agent", "broker"]},
+    )
+    images = repro_images(cloud, 1, "agent", "broker")
+
+    result = deploy_agent(cloud, "repro", DEV, images, actor="test")
+
+    assert result.action == "deployed"
+    # Only the Cloud Run runner has a Job; the record is what the API reads.
+    assert cloud.updates == [("hackbot-agent-repro-dev", images)]
+    record = cloud.record(DEV, "agents/repro")
+    assert record["images"] == images
+    assert record["runtime"] == "cloud_run_job"
+    assert record["runners"] == {"default": "cloud_run_job", "android": "cloud_batch"}
+
+
+def test_every_cloud_run_runner_gets_the_images_for_its_containers() -> None:
+    cloud = runner_cloud(
+        {**DEFAULT, "broker": {}},
+        {**DEFAULT, "name": "big", "cpu": "8", "memory": "32Gi"},
+        jobs={"default": ["agent", "broker"], "big": ["agent"]},
+    )
+    images = repro_images(cloud, 1, "agent", "broker")
+
+    deploy_agent(cloud, "repro", DEV, images, actor="test")
+
+    assert cloud.updates == [
+        ("hackbot-agent-repro-dev", images),
+        ("hackbot-agent-repro--big-dev", {"agent": images["agent"]}),
+    ]
+    assert deploy_agent(cloud, "repro", DEV, images).action == "unchanged"
+
+
+def test_a_broker_only_on_a_batch_runner_still_needs_its_image() -> None:
+    cloud = runner_cloud(
+        DEFAULT, {**ANDROID, "broker": {}}, jobs={"default": ["agent"]}
+    )
+    with pytest.raises(DeployError, match=r"runs containers \['agent', 'broker'\]"):
+        deploy_agent(cloud, "repro", DEV, repro_images(cloud, 1, "agent"))
+
+    images = repro_images(cloud, 1, "agent", "broker")
+    deploy_agent(cloud, "repro", DEV, images, actor="test")
+    assert cloud.updates == [("hackbot-agent-repro-dev", {"agent": images["agent"]})]
+    assert cloud.record(DEV, "agents/repro")["images"] == images
+
+
+def test_every_runner_job_must_be_fully_applied() -> None:
+    cloud = runner_cloud(
+        DEFAULT,
+        {**DEFAULT, "name": "big"},
+        jobs={"default": ["agent"], "big": ["agent"]},
+    )
+    cloud.jobs[DEV.job_name("repro", "big")]["labels"] = {}
+    with pytest.raises(DeployError, match="hackbot-agent-repro--big-dev is labelled"):
+        deploy_agent(cloud, "repro", DEV, repro_images(cloud, 1, "agent"))
+    assert cloud.updates == []
+
+
+@pytest.mark.parametrize(
+    ("runners", "jobs", "images"),
+    [
+        # A broker on a Job whose runner has none.
+        ((DEFAULT,), {"default": ["agent", "broker"]}, ("agent",)),
+        # The same, while another runner's broker gives the agent a broker image.
+        (
+            ({**DEFAULT, "broker": {}}, {**DEFAULT, "name": "big"}),
+            {"default": ["agent", "broker"], "big": ["agent", "broker"]},
+            ("agent", "broker"),
+        ),
+        # A Job missing the broker its runner declares.
+        (
+            ({**DEFAULT, "broker": {}}, {**DEFAULT, "name": "big", "broker": {}}),
+            {"default": ["agent", "broker"], "big": ["agent"]},
+            ("agent", "broker"),
+        ),
+    ],
+)
+def test_a_job_must_run_exactly_the_containers_its_runner_declares(
+    runners: tuple, jobs: dict, images: tuple
+) -> None:
+    cloud = runner_cloud(*runners, jobs=jobs)
+    with pytest.raises(DeployError, match="runner declares"):
+        deploy_agent(cloud, "repro", DEV, repro_images(cloud, 1, *images))
+    assert cloud.updates == []
+
+
+def test_an_agent_without_a_cloud_run_runner_is_not_supported_yet() -> None:
+    cloud = runner_cloud({**ANDROID, "name": "default"}, jobs={})
+    with pytest.raises(DeployError, match="no cloud_run_job runner"):
+        deploy_agent(cloud, "repro", DEV, repro_images(cloud, 1, "agent"))
+
+
+def test_images_terraform_put_on_every_runner_job_are_recorded() -> None:
+    cloud = runner_cloud(
+        DEFAULT, {**ANDROID, "broker": {}}, jobs={"default": ["agent"]}
+    )
+    pinned = repro_images(cloud, 2, "agent", "broker")
+    cloud.apply(
+        DEV,
+        "repro",
+        "h1",
+        images=pinned,
+        runners=[DEFAULT, {**ANDROID, "broker": {}}],
+    )
+    # Terraform put the agent image on the Job; the broker one is for Batch.
+    cloud.jobs[DEV.job_name("repro")]["template"]["template"]["containers"][0][
+        "image"
+    ] = pinned["agent"]
+
+    result = deploy_agent(cloud, "repro", DEV, pinned, actor="test")
+
+    assert result.action == "unchanged"
+    record = cloud.record(DEV, "agents/repro")
+    assert (record["images"], record["deployed_by"]) == (pinned, "terraform")
+    assert record["runners"] == {"default": "cloud_run_job", "android": "cloud_batch"}
+
+
+def test_terraform_pins_are_adopted_only_once() -> None:
+    # The broker runs only on Batch, so no Job shows that a later deploy
+    # replaced the pinned one.
+    batch = {**ANDROID, "broker": {}}
+    cloud = runner_cloud(DEFAULT, batch, jobs={"default": ["agent"]})
+    pinned = repro_images(cloud, 2, "agent", "broker")
+    cloud.apply(DEV, "repro", "h1", images=pinned, runners=[DEFAULT, batch])
+    cloud.jobs[DEV.job_name("repro")]["template"]["template"]["containers"][0][
+        "image"
+    ] = pinned["agent"]
+    newer = {
+        "agent": pinned["agent"],
+        "broker": repro_images(cloud, 3, "broker")["broker"],
+    }
+
+    deploy_agent(cloud, "repro", DEV, newer, actor="test")
+    assert deploy_agent(cloud, "repro", DEV, newer).action == "unchanged"
+    assert cloud.record(DEV, "agents/repro")["images"] == newer
+
+    result = deploy_agent(cloud, "repro", DEV, rollback=True, actor="test")
+    assert result.images == pinned

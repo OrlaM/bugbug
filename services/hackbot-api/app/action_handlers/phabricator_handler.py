@@ -20,10 +20,8 @@ import logging
 import os
 import re
 from collections.abc import Sequence
-from functools import lru_cache
 from typing import Any
 
-from async_lru import alru_cache
 from phabricator_client import PhabricatorClient
 
 from app.action_handlers.base import ActionResult, ApplyContext
@@ -35,21 +33,22 @@ log = logging.getLogger(__name__)
 _DIFF_ARTIFACT_KEY = "changes/phabricator_diff.json"
 
 
-@lru_cache(maxsize=1)
 def _client() -> PhabricatorClient:
+    """A client for one action; the caller closes it with ``async with``."""
     return PhabricatorClient(settings.phabricator)
 
 
-async def _conduit_request(method: str, **payload: Any) -> dict:
-    return await _client().conduit_request(method, **payload)
+async def _conduit_request(
+    client: PhabricatorClient, method: str, **payload: Any
+) -> dict:
+    return await client.conduit_request(method, **payload)
 
 
-def _revision_url(revision_id: int) -> str:
-    return _client().revision_url(revision_id)
+# Repository PHIDs looked up by name, kept for the life of the process.
+_repository_phids: dict[str, str] = {}
 
 
-@alru_cache(maxsize=1)
-async def _repository_phid() -> str:
+async def _repository_phid(client: PhabricatorClient) -> str:
     """The target repository's PHID, needed on every `differential.creatediff` call.
 
     Prefers an explicit `PHABRICATOR_REPOSITORY_PHID` (simplest, most robust —
@@ -62,24 +61,51 @@ async def _repository_phid() -> str:
         return configured
 
     name = os.environ.get("PHABRICATOR_REPOSITORY_NAME", "mozilla-central")
-    result = await _conduit_request("diffusion.repository.search")
+    if name in _repository_phids:
+        return _repository_phids[name]
+    result = await _conduit_request(client, "diffusion.repository.search")
     for repository in result.get("data", []):
         fields = repository.get("fields", {})
         if fields.get("shortName") == name or fields.get("name") == name:
+            _repository_phids[name] = repository["phid"]
             return repository["phid"]
     raise RuntimeError(f"Could not find a Phabricator repository named '{name}'")
 
 
-async def _revision_phid(revision_id: int) -> str | None:
+async def _revision_phid(client: PhabricatorClient, revision_id: int) -> str | None:
     """The PHID of ``D<revision_id>``, or None (logged) when there is no such revision."""
     result = await _conduit_request(
-        "differential.revision.search", constraints={"ids": [revision_id]}
+        client, "differential.revision.search", constraints={"ids": [revision_id]}
     )
     data = result.get("data") or []
     if not data:
         log.warning("Parent revision D%s not found; filing unstacked", revision_id)
         return None
     return data[0]["phid"]
+
+
+async def _reviewer_phids(client: PhabricatorClient, reviewers: list[str]) -> list[str]:
+    """Resolve usernames and ``#group`` names to PHIDs; raise if any is unknown."""
+    usernames = [r for r in reviewers if not r.startswith("#")]
+    slugs = [r.removeprefix("#") for r in reviewers if r.startswith("#")]
+    phids: dict[str, str] = {}
+    if usernames:
+        result = await _conduit_request(
+            client, "user.search", constraints={"usernames": usernames}
+        )
+        for user in result["data"]:
+            phids[user["fields"]["username"].lower()] = user["phid"]
+    if slugs:
+        result = await _conduit_request(
+            client, "project.search", constraints={"slugs": slugs}
+        )
+        for slug, match in result["maps"]["slugMap"].items():
+            phids[f"#{slug}".lower()] = match["projectPHID"]
+
+    unknown = [r for r in reviewers if r.lower() not in phids]
+    if unknown:
+        raise ValueError(f"Unknown Phabricator reviewers: {', '.join(unknown)}")
+    return [phids[r.lower()] for r in reviewers]
 
 
 # moz-phab's arc commit-message template (see mozphab.commits) — replicated so
@@ -111,21 +137,22 @@ def _revision_title(title: str) -> str:
     return _WIP_PREFIX_RE.sub("", title).strip()
 
 
-async def _revision_fields(revision_id: int) -> dict:
+async def _revision_fields(client: PhabricatorClient, revision_id: int) -> dict:
     """The current fields (title/summary/status) of an existing revision."""
     result = await _conduit_request(
-        "differential.revision.search", constraints={"ids": [int(revision_id)]}
+        client, "differential.revision.search", constraints={"ids": [int(revision_id)]}
     )
     data = result.get("data") or []
     return data[0].get("fields", {}) if data else {}
 
 
-async def _diff_commits(diff_id: Any) -> list[dict]:
+async def _diff_commits(client: PhabricatorClient, diff_id: Any) -> list[dict]:
     """Return a diff's existing local commits from ``differential.diff.search``."""
     if not diff_id:
         return []
 
     result = await _conduit_request(
+        client,
         "differential.diff.search",
         constraints={"ids": [int(diff_id)]},
         attachments={"commits": True},
@@ -164,12 +191,12 @@ def _arc_commit_message(
     test_plan: str | None,
     bug_id: Any,
     url: str,
+    reviewers: list[str] | None = None,
 ) -> str:
     """Build moz-phab's arc commit message, with the Differential Revision URL.
 
     Mirrors ``Commit.build_arc_commit_message`` + ``amend_revision_url`` so the
-    reconstructed commit reads identically to a moz-phab submission. Reviewers
-    are always empty: hackbot never assigns them (draft submissions omit them).
+    reconstructed commit reads identically to a moz-phab submission.
     """
     body = summary or ""
     if body:
@@ -179,12 +206,13 @@ def _arc_commit_message(
         title=title,
         body=body,
         test_plan=test_plan or "",
-        reviewers="",
+        reviewers=", ".join(reviewers or []),
         bug_id=bug_id if bug_id is not None else "",
     )
 
 
 async def _set_local_commits(
+    client: PhabricatorClient,
     diff_id: Any,
     local_commits: dict,
     title: str,
@@ -192,6 +220,7 @@ async def _set_local_commits(
     test_plan: str | None,
     bug_id: Any,
     revision_id: int,
+    reviewers: list[str] | None = None,
 ) -> None:
     """Complete and store moz-phab's ``local:commits`` diff property.
 
@@ -201,13 +230,14 @@ async def _set_local_commits(
     URL.
     """
     message = _arc_commit_message(
-        title, summary, test_plan, bug_id, _revision_url(revision_id)
+        title, summary, test_plan, bug_id, client.revision_url(revision_id), reviewers
     )
     for commit_info in local_commits.values():
         commit_info["summary"] = title
         commit_info["message"] = message
 
     await _conduit_request(
+        client,
         "differential.setdiffproperty",
         diff_id=diff_id,
         name="local:commits",
@@ -242,11 +272,13 @@ async def _edit_revision(
     revision_id: int, transactions: list[dict[str, Any]]
 ) -> ActionResult:
     try:
-        await _conduit_request(
-            "differential.revision.edit",
-            objectIdentifier=revision_id,
-            transactions=transactions,
-        )
+        async with _client() as client:
+            await _conduit_request(
+                client,
+                "differential.revision.edit",
+                objectIdentifier=revision_id,
+                transactions=transactions,
+            )
     except Exception as exc:
         log.exception("Failed to edit revision D%s", revision_id)
         return ActionResult.failed(str(exc))
@@ -315,6 +347,7 @@ class SubmitPatchHandler:
         bug_id = params["bug_id"]
         summary = params.get("summary")
         test_plan = params.get("test_plan")
+        reviewers = params.get("reviewers")
 
         if not str(bug_id).isdigit():
             return ActionResult.failed(
@@ -334,59 +367,74 @@ class SubmitPatchHandler:
             )
 
         try:
-            diff_result = await _conduit_request(
-                "differential.creatediff",
-                repositoryPHID=await _repository_phid(),
-                **submission["diff"],
-            )
+            async with _client() as client:
+                # Resolve reviewers first, so an unknown name fails before anything
+                # is created on Phabricator.
+                reviewer_phids = (
+                    await _reviewer_phids(client, reviewers) if reviewers else []
+                )
 
-            # Reviewers are never assigned by hackbot: a draft gets them at
-            # promotion time, and the agent doesn't choose them. A new revision
-            # has no status yet, so plan-changes rides this same edit, unless
-            # the agent opted in to filing its revisions ready for review.
-            title = _revision_title(params["title"])
-            transactions: list[dict[str, Any]] = [
-                {"type": "update", "value": diff_result["phid"]},
-                {"type": "title", "value": title},
-                {"type": "bugzilla.bug-id", "value": str(bug_id)},
-            ]
-            spec = AGENT_REGISTRY.get(ctx.agent)
-            if spec is None or not spec.submit_patches_for_review:
-                transactions.append({"type": "plan-changes", "value": True})
-            if summary:
-                transactions.append({"type": "summary", "value": summary})
-            if test_plan:
-                transactions.append({"type": "testPlan", "value": test_plan})
-            parent_revision_id = params.get("parent_revision_id")
-            if parent_revision_id:
-                parent_phid = await _revision_phid(parent_revision_id)
-                if parent_phid:
-                    transactions.append({"type": "parents.set", "value": [parent_phid]})
+                diff_result = await _conduit_request(
+                    client,
+                    "differential.creatediff",
+                    repositoryPHID=await _repository_phid(client),
+                    **submission["diff"],
+                )
 
-            revision_result = await _conduit_request(
-                "differential.revision.edit", transactions=transactions
-            )
-            revision_id = revision_result["object"]["id"]
+                # Reviewers are set only when the requester asked for them. A new
+                # revision has no status yet, so plan-changes rides this same edit,
+                # unless the agent opted in to filing its revisions ready for review.
+                title = _revision_title(params["title"])
+                transactions: list[dict[str, Any]] = [
+                    {"type": "update", "value": diff_result["phid"]},
+                    {"type": "title", "value": title},
+                    {"type": "bugzilla.bug-id", "value": str(bug_id)},
+                ]
+                spec = AGENT_REGISTRY.get(ctx.agent)
+                if spec is None or not spec.submit_patches_for_review:
+                    transactions.append({"type": "plan-changes", "value": True})
+                if summary:
+                    transactions.append({"type": "summary", "value": summary})
+                if test_plan:
+                    transactions.append({"type": "testPlan", "value": test_plan})
+                parent_revision_id = params.get("parent_revision_id")
+                if parent_revision_id:
+                    parent_phid = await _revision_phid(client, parent_revision_id)
+                    if parent_phid:
+                        transactions.append(
+                            {"type": "parents.set", "value": [parent_phid]}
+                        )
+                if reviewer_phids:
+                    transactions.append(
+                        {"type": "reviewers.set", "value": reviewer_phids}
+                    )
 
-            # Store commit info on the diff, exactly as moz-phab does *after*
-            # creating the revision (so the message can embed the Differential
-            # Revision URL). Without this, `moz-phab patch` on the revision
-            # fails with "a diff without commit information detected".
-            await _set_local_commits(
-                diff_result["diffid"],
-                submission["local_commits"],
-                title,
-                summary,
-                test_plan,
-                bug_id,
-                revision_id,
-            )
+                revision_result = await _conduit_request(
+                    client, "differential.revision.edit", transactions=transactions
+                )
+                revision_id = revision_result["object"]["id"]
+
+                # Store commit info on the diff, exactly as moz-phab does *after*
+                # creating the revision (so the message can embed the Differential
+                # Revision URL). Without this, `moz-phab patch` on the revision
+                # fails with "a diff without commit information detected".
+                await _set_local_commits(
+                    client,
+                    diff_result["diffid"],
+                    submission["local_commits"],
+                    title,
+                    summary,
+                    test_plan,
+                    bug_id,
+                    revision_id,
+                    reviewers,
+                )
         except Exception as exc:
             log.exception("Failed to submit Phabricator diff for bug %s", bug_id)
             return ActionResult.failed(str(exc))
 
         return ActionResult.ok(
-            {"revision_id": revision_id, "url": _revision_url(revision_id)}
+            {"revision_id": revision_id, "url": client.revision_url(revision_id)}
         )
 
 
@@ -424,51 +472,55 @@ class UpdatePatchHandler:
             )
 
         try:
-            fields = await _revision_fields(revision_id)
-            previous_diff_id = fields.get("diffID")
-            author_fields = _local_commit_author_fields(
-                await _diff_commits(previous_diff_id)
-            )
-            for commit_info in submission["local_commits"].values():
-                commit_info.update(author_fields)
+            async with _client() as client:
+                fields = await _revision_fields(client, revision_id)
+                previous_diff_id = fields.get("diffID")
+                author_fields = _local_commit_author_fields(
+                    await _diff_commits(client, previous_diff_id)
+                )
+                for commit_info in submission["local_commits"].values():
+                    commit_info.update(author_fields)
 
-            diff_result = await _conduit_request(
-                "differential.creatediff",
-                repositoryPHID=await _repository_phid(),
-                **submission["diff"],
-            )
-            transactions: list[dict[str, Any]] = [
-                {"type": "update", "value": diff_result["phid"]}
-            ]
-            title = fields.get("title") or f"D{revision_id}"
-            summary = fields.get("summary")
-            test_plan = fields.get("testPlan")
-            if params.get("title"):
-                title = _revision_title(params["title"])
-                transactions.append({"type": "title", "value": title})
-            if params.get("summary"):
-                summary = params["summary"]
-                transactions.append({"type": "summary", "value": summary})
-            if params.get("test_plan"):
-                test_plan = params["test_plan"]
-                transactions.append({"type": "testPlan", "value": test_plan})
-            transactions += extra_transactions
+                diff_result = await _conduit_request(
+                    client,
+                    "differential.creatediff",
+                    repositoryPHID=await _repository_phid(client),
+                    **submission["diff"],
+                )
+                transactions: list[dict[str, Any]] = [
+                    {"type": "update", "value": diff_result["phid"]}
+                ]
+                title = fields.get("title") or f"D{revision_id}"
+                summary = fields.get("summary")
+                test_plan = fields.get("testPlan")
+                if params.get("title"):
+                    title = _revision_title(params["title"])
+                    transactions.append({"type": "title", "value": title})
+                if params.get("summary"):
+                    summary = params["summary"]
+                    transactions.append({"type": "summary", "value": summary})
+                if params.get("test_plan"):
+                    test_plan = params["test_plan"]
+                    transactions.append({"type": "testPlan", "value": test_plan})
+                transactions += extra_transactions
 
-            await _conduit_request(
-                "differential.revision.edit",
-                objectIdentifier=revision_id,
-                transactions=transactions,
-            )
+                await _conduit_request(
+                    client,
+                    "differential.revision.edit",
+                    objectIdentifier=revision_id,
+                    transactions=transactions,
+                )
 
-            await _set_local_commits(
-                diff_result["diffid"],
-                submission["local_commits"],
-                title,
-                summary,
-                test_plan,
-                fields.get("bugzilla.bug-id"),
-                revision_id,
-            )
+                await _set_local_commits(
+                    client,
+                    diff_result["diffid"],
+                    submission["local_commits"],
+                    title,
+                    summary,
+                    test_plan,
+                    fields.get("bugzilla.bug-id"),
+                    revision_id,
+                )
         except Exception as exc:
             log.exception("Failed to update Phabricator revision D%s", revision_id)
             return ActionResult.failed(str(exc))

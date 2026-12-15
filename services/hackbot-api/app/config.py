@@ -1,5 +1,6 @@
 from typing import Annotated, Literal
 
+from bugzilla_client import BugzillaSettings
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from phabricator_client import PhabricatorSettings
@@ -132,6 +133,15 @@ class Settings(BaseSettings):
     signed_policy_max_bytes: int = 5 * 1024 * 1024 * 1024
     signed_policy_grace_seconds: int = 60 * 60
 
+    # The deployment registry, written by Terraform and the deploy pipeline:
+    # applied.json (each agent's runners), deployments/agents/<agent>.json
+    # (the images deployed), and batch/<instance>.json (the static part of
+    # each Cloud Batch runner's job). Read for runs on a non-default runner.
+    registry_bucket: str = ""
+    # How long a Cloud Batch job may wait for its VM and image before the
+    # agent starts, on top of its run time, for the signed upload policy.
+    batch_queue_allowance_seconds: int = 10 * 60
+
     # Largest run artifact an action handler downloads unless it asks for a
     # different limit. Guards against loading something like a multi-GB patch
     # into memory, which can take the service down.
@@ -151,9 +161,7 @@ class Settings(BaseSettings):
     # Bugzilla uses a separate shared-secret header and bot identity. These map
     bugzilla_webhook: BugzillaWebhookSettings
 
-    bugzilla_api_url: str = "https://bugzilla.mozilla.org/rest"
-    bugzilla_api_key: str
-    bugzilla_edge_key: str | None = None
+    bugzilla: BugzillaSettings
 
     slack: SlackSettings
 
@@ -188,8 +196,8 @@ class Settings(BaseSettings):
         "env_file_encoding": "utf-8",
         "extra": "ignore",
         "hide_input_in_errors": True,
-        # Populate the nested `phabricator` / webhook models from their prefixed
-        # env vars in this single parse.
+        # Populate the nested `phabricator` / `bugzilla` / webhook models from
+        # their prefixed env vars in this single parse.
         # max_split=1 splits only on the first underscore, so PHABRICATOR_API_KEY
         # -> phabricator.api_key (not phabricator.api.key) and flat fields still
         # bind to their own exact env var names.

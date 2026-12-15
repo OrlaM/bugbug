@@ -3,7 +3,13 @@ from enum import Enum
 from typing import Annotated, Any, Literal, Union
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    model_validator,
+)
 
 
 class RunStatus(str, Enum):
@@ -35,10 +41,30 @@ class IdentityProvider(str, Enum):
     slack = "slack"
 
 
+class Identity(BaseModel):
+    """A person on an identity provider, as sent in the `Hackbot-Requester` header.
+
+    `id` is their stable ID there. The others are what the provider reports
+    about them, when the caller has it.
+    """
+
+    provider: IdentityProvider
+    id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    nick: str | None = None
+    name: str | None = None
+    email: str | None = None
+
+
 class AgentInputs(BaseModel):
     """Run-level inputs shared by every agent."""
 
     require_review: bool = False
+    # Where the run executes: one of the runners in the agent's [deploy] table
+    # (hackbot.toml). Every agent has "default"; the others, like "android",
+    # offer what it can't. Same rule as runner names there.
+    runner: str = Field(
+        default="default", pattern=r"^[a-z](-?[a-z0-9])*$", max_length=20
+    )
 
 
 class ArtifactRef(BaseModel):
@@ -253,6 +279,13 @@ class GeckoTriageInputs(AgentInputs):
     model: str | None = None
     max_turns: Annotated[int | None, Field(ge=1, le=200)] = None
     max_budget_usd: Annotated[float | None, Field(gt=0, le=20)] = None
+    effort: str | None = None
+
+
+class PerfFixScoutInputs(AgentInputs):
+    bug_id: int
+    model: str | None = None
+    max_turns: int | None = None
     effort: str | None = None
 
 

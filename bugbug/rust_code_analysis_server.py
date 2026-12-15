@@ -9,21 +9,31 @@ import time
 
 import requests
 
-from bugbug import utils
+from bugbug import profiling, utils
 
 logger = logging.getLogger(__name__)
 
 
 START_RETRIES = 14
+# How many times to check whether a started server is ready, 0.05 seconds apart.
+PING_RETRIES = 100
+# How many times to send a metrics request, restarting the server in between when it
+# drops the connection or crashes.
+METRICS_RETRIES = 5
 HEADERS = {"Content-type": "application/octet-stream"}
 
 
 class RustCodeAnalysisServer:
+    @profiling.marker("Mining", "start the rust-code-analysis server")
     def __init__(self, thread_num: int | None = None):
-        for _ in range(START_RETRIES):
-            self.start_process(thread_num)
+        self.thread_num = thread_num
+        self.start()
 
-            for _ in range(START_RETRIES):
+    def start(self) -> None:
+        for _ in range(START_RETRIES):
+            self.start_process(self.thread_num)
+
+            for _ in range(PING_RETRIES):
                 if self.ping():
                     logger.info("Rust code analysis server is ready to accept queries")
                     return
@@ -31,7 +41,7 @@ class RustCodeAnalysisServer:
                     if self.proc.poll() is not None:
                         break
 
-                    time.sleep(0.35)
+                    time.sleep(0.05)
 
         self.terminate()
         raise RuntimeError("Unable to run rust-code-analysis server")
@@ -52,6 +62,10 @@ class RustCodeAnalysisServer:
             raise RuntimeError(
                 "rust-code-analysis is required for code analysis"
             ) from exc
+
+    def restart(self) -> None:
+        self.terminate()
+        self.start()
 
     def terminate(self):
         if self.proc is not None:
@@ -78,8 +92,21 @@ class RustCodeAnalysisServer:
                 classes, functions, nested functions, ...
         """
         unit = 1 if unit else 0
-        url = f"{self.base_url}/metrics?file_name={filename}&unit={unit}"
-        r = requests.post(url, data=code, headers=HEADERS)
+        for _ in range(METRICS_RETRIES):
+            # The URL changes when the server is restarted.
+            url = f"{self.base_url}/metrics?file_name={filename}&unit={unit}"
+            try:
+                r = requests.post(url, data=code, headers=HEADERS)
+                break
+            except requests.exceptions.ConnectionError:
+                logger.warning(
+                    "Connection error when getting metrics for %s, restarting the rust-code-analysis server",
+                    filename,
+                )
+                self.restart()
+        else:
+            logger.error("Failed to get metrics for %s", filename)
+            return {}
 
         if not r.ok:
             return {}

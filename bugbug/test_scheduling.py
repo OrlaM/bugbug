@@ -3,6 +3,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this file,
 # You can obtain one at http://mozilla.org/MPL/2.0/.
 
+import array
 import bisect
 import collections
 import dataclasses
@@ -20,6 +21,7 @@ import shelve
 import shutil
 import struct
 import subprocess
+import time
 import tomllib
 from datetime import datetime
 from pathlib import Path
@@ -39,10 +41,12 @@ from typing import (
     cast,
 )
 
+import numpy as np
 import orjson
+import scipy.sparse
 from tqdm import tqdm
 
-from bugbug import build_platforms, db, repository
+from bugbug import build_platforms, db, profiling, repository
 from bugbug.utils import (
     ExpQueue,
     LMDBDict,
@@ -246,6 +250,8 @@ def get_full_graph_tasks(content: bytes, labels: set[str]) -> dict[str, dict]:
     return tasks
 
 
+# The same few thousand task names recur in every push.
+@functools.cache
 def rename_task(task: str) -> str:
     # https://bugzilla.mozilla.org/show_bug.cgi?id=1602863
     task = task.replace("test-linux64", "test-linux1804-64")
@@ -557,7 +563,7 @@ def get_config_select_regressions(
 
 def get_push_data(
     granularity: str,
-) -> tuple[Callable[[], Iterator[PushResult]], int, tuple[Runnable, ...]]:
+) -> tuple[Callable[..., Iterator[PushResult]], int, tuple[Runnable, ...]]:
     if granularity == "label":
         push_data_db = PUSH_DATA_LABEL_DB
     elif granularity == "group":
@@ -615,7 +621,9 @@ def get_push_data(
     all_runnables_set = set(all_runnables)
     logger.info("%d runnables run in the last 28 pushes", len(all_runnables_set))
 
-    def push_data_iter() -> Iterator[PushResult]:
+    # Pass `revs` to only get the pushes whose first revision is in it, skipping the renaming
+    # and filtering of the others.
+    def push_data_iter(revs: Set[str] | None = None) -> Iterator[PushResult]:
         return (
             (
                 revisions,
@@ -639,6 +647,7 @@ def get_push_data(
             for revisions, fix_revision, push_tasks, possible_regressions, likely_regressions in db.read(
                 push_data_db
             )
+            if revs is None or revisions[0] in revs
         )
 
     if granularity == "config_group":
@@ -781,6 +790,10 @@ def close_failing_together_db(granularity: str) -> None:
     failing_together.pop(granularity)
 
 
+# How many pushes to count at once, to bound the memory used for the matrices.
+FAILING_TOGETHER_CHUNK_SIZE = 1000
+
+
 def generate_failing_together_probabilities(
     granularity: str,
     push_data: Iterator[PushResult],
@@ -792,54 +805,125 @@ def generate_failing_together_probabilities(
 
     remove_failing_together_db(granularity)
 
-    count_runs: collections.Counter = collections.Counter()
-    count_single_failures: collections.Counter = collections.Counter()
-    count_both_failures: collections.Counter = collections.Counter()
+    # Each row of the "ran" and "failed" matrices is a push (or, at config/group
+    # granularity, a manifest in a push) and each column is a runnable. The number
+    # of rows where two runnables both ran (or failed) is then a matrix product,
+    # which is much faster than counting each couple of each push in Python.
+    runnable_ids: dict[Runnable, int] = {}
+    push_sizes: array.array = array.array("i")
+    cols: array.array = array.array("i")
+    failed: array.array = array.array("b")
+    # The manifest of each runnable, at config/group granularity.
+    group_ids: dict[Group, int] = {}
+    runnable_groups: array.array = array.array("i")
 
-    def count_runs_and_failures(tasks):
-        for task1, task2 in itertools.combinations(sorted(tasks), 2):
-            count_runs[(task1, task2)] += 1
+    runs = scipy.sparse.csr_array((0, 0), dtype=np.int32)
+    both_failures = scipy.sparse.csr_array((0, 0), dtype=np.int32)
+    failed_ran = scipy.sparse.csr_array((0, 0), dtype=np.int32)
 
-            if task1 in failures:
-                if task2 in failures:
-                    count_both_failures[(task1, task2)] += 1
-                else:
-                    count_single_failures[(task1, task2)] += 1
-            elif task2 in failures:
-                count_single_failures[(task1, task2)] += 1
+    def count_chunk() -> None:
+        nonlocal runs, both_failures, failed_ran
+        # Pushes with no runnables add no couples.
+        if not cols:
+            del push_sizes[:]
+            return
 
-    all_available_configs: Set[str] = set()
-    available_configs_by_group: dict[Group, Set[str]] = collections.defaultdict(set)
+        col_array = np.array(cols, dtype=np.int32)
+        row_array = np.repeat(np.arange(len(push_sizes)), push_sizes)
+        if granularity == "config_group":
+            for _config, group in itertools.islice(
+                runnable_ids, len(runnable_groups), None
+            ):
+                runnable_groups.append(
+                    group_ids.setdefault(Group(group), len(group_ids))
+                )
+            groups = np.array(runnable_groups, dtype=np.int64)[col_array]
+            _, row_array = np.unique(
+                row_array * len(group_ids) + groups, return_inverse=True
+            )
+        failed_mask = np.array(failed, dtype=bool)
 
-    for (
+        shape = (int(row_array.max()) + 1, len(runnable_ids))
+        ran_matrix = scipy.sparse.csc_array(
+            (np.ones(len(col_array), dtype=np.int32), (row_array, col_array)),
+            shape=shape,
+        )
+        failed_matrix = scipy.sparse.csc_array(
+            (
+                np.ones(int(failed_mask.sum()), dtype=np.int32),
+                (row_array[failed_mask], col_array[failed_mask]),
+            ),
+            shape=shape,
+        )
+
+        for total in (runs, both_failures, failed_ran):
+            total.resize((shape[1], shape[1]))
+        runs = runs + ran_matrix.T @ ran_matrix
+        both_failures = both_failures + failed_matrix.T @ failed_matrix
+        failed_ran = failed_ran + failed_matrix.T @ ran_matrix
+
+        del push_sizes[:], cols[:], failed[:]
+
+    for i, (
         revisions,
         _fix_revision,
         tasks,
         likely_regressions,
         candidate_regressions,
-    ) in tqdm(push_data, total=push_data_count):
+    ) in enumerate(tqdm(push_data, total=push_data_count)):
         failures = set(likely_regressions + candidate_regressions)
         all_tasks_set = set(tasks) | failures
-        all_tasks = list(all_tasks_set)
 
-        # At config/group granularity, only consider redundancy between the same manifest
-        # on different configurations, and not between manifests too.
-        if granularity == "config_group":
-            all_available_configs.update(config for config, group in all_tasks)
-            for config, group in all_tasks:
-                available_configs_by_group[group].add(config)
-
-            groups = itertools.groupby(
-                sorted(all_tasks, key=lambda x: x[1]), key=lambda x: x[1]
-            )
-            for _manifest, group_tasks in groups:
-                count_runs_and_failures(group_tasks)
+        cols.extend(
+            [runnable_ids.setdefault(task, len(runnable_ids)) for task in all_tasks_set]
+        )
+        push_sizes.append(len(all_tasks_set))
+        if failures:
+            failed.extend([task in failures for task in all_tasks_set])
         else:
-            all_available_configs |= all_tasks_set
-            count_runs_and_failures(all_tasks)
+            failed.frombytes(bytes(len(all_tasks_set)))
+
+        if i % FAILING_TOGETHER_CHUNK_SIZE == FAILING_TOGETHER_CHUNK_SIZE - 1:
+            count_chunk()
 
         if up_to is not None and revisions[0] == up_to:
             break
+
+    count_chunk()
+
+    all_available_configs: Set[str] = set()
+    available_configs_by_group: dict[Group, Set[str]] = collections.defaultdict(set)
+    if granularity == "config_group":
+        for config, group in runnable_ids:
+            all_available_configs.add(config)
+            available_configs_by_group[Group(group)].add(config)
+    else:
+        all_available_configs = cast(Set[str], set(runnable_ids))
+
+    # Couples are made of runnables in sorted order.
+    runnables = list(runnable_ids)
+    rank = np.empty(len(runnables), dtype=np.int64)
+    rank[sorted(range(len(runnables)), key=runnables.__getitem__)] = np.arange(
+        len(runnables)
+    )
+
+    def to_counter(matrix: scipy.sparse.csr_array) -> collections.Counter:
+        entries = matrix.tocoo()
+        keep = (rank[entries.row] < rank[entries.col]) & (entries.data != 0)
+        return collections.Counter(
+            {
+                (runnables[task1], runnables[task2]): count
+                for task1, task2, count in zip(
+                    entries.row[keep].tolist(),
+                    entries.col[keep].tolist(),
+                    entries.data[keep].tolist(),
+                )
+            }
+        )
+
+    count_runs = to_counter(runs)
+    count_both_failures = to_counter(both_failures)
+    count_single_failures = to_counter(failed_ran + failed_ran.T - 2 * both_failures)
 
     stats = {}
 
@@ -1585,10 +1669,16 @@ _files_by_repo: dict[str, _RepoFiles] = collections.defaultdict(_RepoFiles)
 
 
 def _hg(repo_dir: str, *args: str) -> bytes:
+    text = (
+        " ".join(args)
+        if len(args) <= 6
+        else f"{' '.join(args[:5])} and {len(args) - 5} more"
+    )
     # Not using the command server, as it is slow to read a large output.
-    return subprocess.run(
-        ["hg", *args], cwd=repo_dir, check=True, capture_output=True
-    ).stdout
+    with profiling.marker("hg", text):
+        return subprocess.run(
+            ["hg", *args], cwd=repo_dir, check=True, capture_output=True
+        ).stdout
 
 
 def _get_files(repo_dir: str, rev: str) -> list[str]:
@@ -1627,7 +1717,10 @@ def _get_files(repo_dir: str, rev: str) -> list[str]:
                 manifests_changed = True
 
         if added or removed:
-            cached.files = sorted((set(cached.files) - removed) | added)
+            files = [path for path in cached.files if path not in removed]
+            files.extend(added)
+            files.sort()
+            cached.files = files
 
         # The test manifests by the paths they include only change if test manifests change,
         # or if files are added or removed, as they might match the globs of support files.
@@ -1676,6 +1769,7 @@ def _read_files(repo_dir: str, rev: str, paths: list[str]) -> dict[str, bytes]:
     }
 
 
+@profiling.marker("Test manifests", "find the manifests for the modified paths")
 def find_manifests_for_paths(repo_dir: str, paths: list[str], rev: str) -> set[str]:
     """The test manifests and web-platform test directories to run for modified paths.
 
@@ -1687,6 +1781,7 @@ def find_manifests_for_paths(repo_dir: str, paths: list[str], rev: str) -> set[s
 
     manifest_by_path = cached.manifest_by_path
     if manifest_by_path is None:
+        rebuild_start = time.monotonic()
         manifest_by_path = cached.manifest_by_path = collections.defaultdict(set)
 
         toml_paths = []
@@ -1708,21 +1803,23 @@ def find_manifests_for_paths(repo_dir: str, paths: list[str], rev: str) -> set[s
 
         # Only parse the manifests which changed since the revision the files were computed from.
         to_parse = [p for p in toml_paths if p not in cached.parsed_manifests]
-        for toml_rel, content in _read_files(repo_dir, rev, to_parse).items():
-            try:
-                data = tomllib.loads(content.decode("utf-8"))
-            except UnicodeDecodeError, tomllib.TOMLDecodeError:
-                logger.warning("Failed to parse %s", toml_rel)
-                data = None
+        contents = _read_files(repo_dir, rev, to_parse)
+        with profiling.marker("Test manifests", f"parse {len(contents)} manifests"):
+            for toml_rel, content in contents.items():
+                try:
+                    data = tomllib.loads(content.decode("utf-8"))
+                except UnicodeDecodeError, tomllib.TOMLDecodeError:
+                    logger.warning("Failed to parse %s", toml_rel)
+                    data = None
 
-            # HACK: If there is no "DEFAULT" key and there is no key that starts with "test", this is unlikely a test manifest.
-            if data is not None and (
-                "DEFAULT" not in data
-                and not any(key.startswith("test") for key in data)
-            ):
-                data = None
+                # HACK: If there is no "DEFAULT" key and there is no key that starts with "test", this is unlikely a test manifest.
+                if data is not None and (
+                    "DEFAULT" not in data
+                    and not any(key.startswith("test") for key in data)
+                ):
+                    data = None
 
-            cached.parsed_manifests[toml_rel] = data
+                cached.parsed_manifests[toml_rel] = data
 
         for toml_rel in toml_paths:
             data = cached.parsed_manifests.get(toml_rel)
@@ -1785,6 +1882,13 @@ def find_manifests_for_paths(repo_dir: str, paths: list[str], rev: str) -> set[s
                     manifest_by_path[os.path.normpath(os.path.join(toml_dir, key))].add(
                         toml_rel
                     )
+
+        profiling.record_marker(
+            "Test manifests",
+            rebuild_start,
+            time.monotonic(),
+            "map the paths to the manifests",
+        )
 
     manifests = set()
 
@@ -1908,6 +2012,7 @@ def approximate_manifests_for_paths(
     return result
 
 
+@profiling.marker("Test manifests", "find the Gradle paths")
 def find_gradle_paths(repo_dir: str, rev: str) -> list[str]:
     """The paths out of mobile/ which the Android Gradle builds use, at revision `rev`.
 
@@ -1947,6 +2052,7 @@ def _get_cppunit_test_names(repo_dir: str, rev: str) -> set[str]:
     return {f"{key}.cpp" for key in data if key != "DEFAULT"}
 
 
+@profiling.marker("Test manifests", "find the tasks for the modified paths")
 def find_tasks_for_paths(
     repo_dir: str,
     known_tasks: tuple[str, ...],

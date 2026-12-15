@@ -9,11 +9,13 @@ import json
 import logging
 import os
 import re
+import shutil
 import socket
 import subprocess
 import tarfile
 import urllib.parse
 from collections import deque
+from compression import zstd
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import cache, partial
@@ -30,10 +32,9 @@ import psutil
 import requests
 import taskcluster
 import tenacity
-import zstandard
 from requests.packages.urllib3.util.retry import Retry
 
-from bugbug import get_bugbug_version
+from bugbug import get_bugbug_version, profiling
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -209,6 +210,7 @@ def list_s3(prefix: str) -> set[str]:
     return keys
 
 
+@profiling.marker("Download", "{url}")
 def download_check_etag(url, path=None):
     session = get_session(urllib.parse.urlparse(url).netloc)
     r = session.head(url, allow_redirects=True)
@@ -332,13 +334,16 @@ def zstd_compress(path: str) -> None:
         subprocess.run(["zstdmt", "-f", path], check=True)
     except FileNotFoundError as error:
         logger.warning(
-            "%s. Falling back to zstandard API, which could be slower.", error
+            "%s. Falling back to compression.zstd API, which could be slower.", error
         )
-        cctx = zstandard.ZstdCompressor()
-        with open(path, "rb") as input_f, open(f"{path}.zst", "wb") as output_f:
-            cctx.copy_stream(input_f, output_f)
+        with (
+            open(path, "rb") as input_f,
+            zstd.ZstdFile(f"{path}.zst", "wb") as output_f,
+        ):
+            shutil.copyfileobj(input_f, output_f)
 
 
+@profiling.marker("Extract", "{path}.zst")
 def zstd_decompress(path: str) -> None:
     if not os.path.exists(f"{path}.zst"):
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
@@ -347,28 +352,31 @@ def zstd_decompress(path: str) -> None:
         subprocess.run(["zstdmt", "-df", f"{path}.zst"], check=True)
     except FileNotFoundError as error:
         logger.warning(
-            "%s. Falling back to zstandard API, which could be slower.", error
+            "%s. Falling back to compression.zstd API, which could be slower.", error
         )
-        dctx = zstandard.ZstdDecompressor()
-        with open(f"{path}.zst", "rb") as input_f, open(path, "wb") as output_f:
-            dctx.copy_stream(input_f, output_f)
+        with (
+            zstd.ZstdFile(f"{path}.zst", "rb") as input_f,
+            open(path, "wb") as output_f,
+        ):
+            shutil.copyfileobj(input_f, output_f)
 
 
 @contextmanager
 def open_tar_zst(path: str, mode: str) -> Iterator[tarfile.TarFile]:
     if mode == "w":
-        cctx = zstandard.ZstdCompressor(threads=-1)
+        # Use one worker per CPU, if libzstd was built with multithreading support.
+        _, max_workers = zstd.CompressionParameter.nb_workers.bounds()
+        options: dict[int, int] = {
+            zstd.CompressionParameter.nb_workers: min(os.cpu_count() or 1, max_workers)
+        }
         with (
-            open(path, "wb") as output_file,
-            cctx.stream_writer(output_file) as compressor,
+            zstd.ZstdFile(path, "wb", options=options) as compressor,
             tarfile.open(mode="w|", fileobj=compressor) as tar,
         ):
             yield tar
     elif mode == "r":
-        dctx = zstandard.ZstdDecompressor()
         with (
-            open(path, "rb") as input_file,
-            dctx.stream_reader(input_file) as reader,
+            zstd.ZstdFile(path, "rb") as reader,
             tarfile.open(mode="r|", fileobj=reader) as tar,
         ):
             yield tar
@@ -387,12 +395,13 @@ def create_tar_zst(path: str) -> None:
         subprocess.run(["tar", "-I", "zstdmt", "-cf", path, inner_path], check=True)
     except subprocess.CalledProcessError as error:
         logger.warning(
-            "%s. Falling back to zstandard API, which could be slower.", error
+            "%s. Falling back to compression.zstd API, which could be slower.", error
         )
         with open_tar_zst(path, "w") as tar:
             tar.add(inner_path)
 
 
+@profiling.marker("Extract", "{path}")
 def extract_tar_zst(path: str) -> None:
     if not os.path.exists(path):
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
@@ -401,7 +410,7 @@ def extract_tar_zst(path: str) -> None:
         subprocess.run(["tar", "-I", "zstdmt", "-xf", path], check=True)
     except subprocess.CalledProcessError as error:
         logger.warning(
-            "%s. Falling back to zstandard API, which could be slower.", error
+            "%s. Falling back to compression.zstd API, which could be slower.", error
         )
         with open_tar_zst(path, "r") as tar:
             tar.extractall()
@@ -470,9 +479,9 @@ class ExpQueue:
             self.list[day - self.start_day] = value
         elif day > self.last_day:
             last_val = self.list[-1]
-            # We need to extend the list except for 2 elements (the last, which
-            # is going to be the same, and the one we are adding now).
-            range_end = min(day - self.last_day, self.list.maxlen) - 2
+            # The skipped days have the value of the last day, then the value is
+            # added for the new day.
+            range_end = min(day - self.last_day, self.list.maxlen) - 1
             if range_end > 0:
                 self.list.extend(last_val for _ in range(range_end))
 
@@ -483,6 +492,32 @@ class ExpQueue:
             raise AssertionError("Can't insert in the past")
 
         assert day == self.last_day
+
+
+class ExpCommits:
+    """The commits until each of the last days (see ExpQueue), e.g. the ones touching a file.
+
+    Commits are only added on the latest day, so the commits until any day are the first ones
+    until the latest day: they are stored once, with their number until each day.
+    """
+
+    def __init__(self, start_day: int, maxlen: int) -> None:
+        self.commits: list[str] = []
+        self.counts = ExpQueue(start_day, maxlen, 0)
+
+    def __deepcopy__(self, memo):
+        result = ExpCommits.__new__(ExpCommits)
+        # We don't need to deepcopy the commits, as they are immutable.
+        result.commits = self.commits.copy()
+        result.counts = self.counts.__deepcopy__(memo)
+        return result
+
+    def __getitem__(self, day: int) -> list[str]:
+        return self.commits[: self.counts[day]]
+
+    def append(self, day: int, commit: str) -> None:
+        self.commits.append(commit)
+        self.counts[day] = len(self.commits)
 
 
 class LMDBDict:
@@ -603,6 +638,7 @@ def setup_mozci():
     wait=tenacity.wait_exponential(multiplier=2, min=2),
     reraise=True,
 )
+@profiling.marker("hg.mozilla.org", "automationrelevance {branch} {revision}")
 def get_automationrelevance(branch: str, revision: str) -> dict:
     response = get_session("hgmo").get(
         f"https://hg.mozilla.org/{branch}/json-automationrelevance/{revision}",
@@ -611,7 +647,23 @@ def get_automationrelevance(branch: str, revision: str) -> dict:
         },
     )
     response.raise_for_status()
-    return response.json()
+    # Commit messages can contain escaped lone surrogates (e.g. half of an emoji), which
+    # orjson refuses to serialize when the data is written to a DB.
+    return replace_lone_surrogates(response.json())
+
+
+def replace_lone_surrogates(obj: Any) -> Any:
+    """Replace lone surrogates in the strings of a JSON object with U+FFFD."""
+    if isinstance(obj, str):
+        return obj.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    if isinstance(obj, list):
+        return [replace_lone_surrogates(item) for item in obj]
+    if isinstance(obj, dict):
+        return {
+            replace_lone_surrogates(key): replace_lone_surrogates(value)
+            for key, value in obj.items()
+        }
+    return obj
 
 
 def get_hgmo_stack_changesets(branch: str, revision: str) -> list[dict]:
@@ -737,4 +789,5 @@ class StepTimer:
     def done(self, step: str) -> None:
         now = monotonic()
         self.logger.info("%s took %.2f s", step, now - self.start)
+        profiling.record_marker("Step", self.start, now, step)
         self.start = now

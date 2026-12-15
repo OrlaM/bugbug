@@ -4,6 +4,7 @@ import asyncio
 import logging
 from typing import Annotated
 
+from bugzilla_client import BugzillaClient
 from fastapi import (
     APIRouter,
     Depends,
@@ -13,7 +14,7 @@ from fastapi import (
     Response,
     status,
 )
-from hackbot_client import HackbotClient
+from hackbot_client import HackbotClient, Identity, IdentityProvider, Source
 from phabricator_client import PhabricatorClient
 from slack_bolt.adapter.fastapi.async_handler import AsyncSlackRequestHandler
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -49,9 +50,9 @@ log = logging.getLogger(__name__)
 router = APIRouter(prefix="/webhooks")
 
 
-def get_phabricator_client() -> PhabricatorClient:
-    """Dependency: a Conduit client built from the service's Phabricator config."""
-    return PhabricatorClient(settings.phabricator)
+def get_phabricator_client(request: Request) -> PhabricatorClient:
+    """Dependency: the app-scoped Conduit client, closed when the app shuts down."""
+    return request.state.phabricator_client
 
 
 def get_slack_handler(request: Request) -> AsyncSlackRequestHandler:
@@ -94,8 +95,7 @@ def get_bugzilla_authorizer(request: Request) -> BugzillaAuthorizer:
     authorizer = getattr(request.app.state, "bugzilla_authorizer", None)
     if authorizer is None:
         authorizer = BugzillaAuthorizer(
-            settings.bugzilla_api_url,
-            settings.bugzilla_api_key,
+            BugzillaClient(settings.bugzilla),
             settings.bugzilla_webhook.authorized_group,
         )
         request.app.state.bugzilla_authorizer = authorizer
@@ -187,6 +187,10 @@ async def phabricator_webhook(
             "comment": detected.comment,
         },
         dedupe_key=f"phab-txn:{detected.anchor_phid}",
+        source=Source.phabricator,
+        identity=Identity(
+            provider=IdentityProvider.phabricator, id=detected.author_phid
+        ),
     )
     if not run.is_new:
         log.info(
@@ -244,6 +248,13 @@ async def bugzilla_webhook(
             "comment": detected.comment,
         },
         dedupe_key=f"ni{detected.flag_id}",
+        source=Source.bugzilla,
+        identity=Identity(
+            provider=IdentityProvider.bugzilla,
+            id=str(detected.user_id),
+            name=detected.user_real_name,
+            email=detected.user_login,
+        ),
     )
     if not run.is_new:
         log.info(
@@ -354,6 +365,12 @@ async def _trigger_github_mention(
             "comment": mention.comment,
         },
         dedupe_key=mention.dedupe_key,
+        source=Source.github,
+        identity=Identity(
+            provider=IdentityProvider.github,
+            id=str(mention.sender["id"]),
+            nick=mention.sender["login"],
+        ),
     )
     if not run.is_new:
         log.info(

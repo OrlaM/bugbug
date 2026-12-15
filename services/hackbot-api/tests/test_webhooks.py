@@ -10,9 +10,11 @@ dispatch retry behavior.
 import hashlib
 import hmac
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from app import main
 from app.auth import verify_phabricator_signature
 from app.bugzilla_webhook import detect_needinfo_request
 from app.config import settings
@@ -33,7 +35,13 @@ from app.phabricator_webhook import (
 )
 from app.routers import webhooks
 from fastapi.testclient import TestClient
-from hackbot_client import RunStatus, TriggeredRun
+from hackbot_client import (
+    Identity,
+    IdentityProvider,
+    RunStatus,
+    Source,
+    TriggeredRun,
+)
 from sqlalchemy.dialects import postgresql
 
 SECRET = "test-secret"
@@ -406,6 +414,7 @@ async def test_detect_mention_accepts_group_member(monkeypatch):
         revision_id=42,
         bug_id=12345,
         anchor_phid="PHID-XACT-1",
+        author_phid="PHID-USER-authorized",
     )
     # Only this delivery's transactions are fetched, not the whole history.
     client.search_transactions.assert_awaited_once_with(
@@ -453,6 +462,7 @@ async def test_detect_mention_enriches_inline_anchor(monkeypatch):
         revision_id=42,
         bug_id=12345,
         anchor_phid="PHID-XACT-1",
+        author_phid="PHID-USER-authorized",
     )
 
 
@@ -569,9 +579,13 @@ class _FakeHackbotClient:
     def __init__(self):
         self.calls = []
         self.dedupe_keys = []
+        self.identities = []
 
-    async def trigger_run(self, agent_name, inputs, *, dedupe_key=None):
+    async def trigger_run(
+        self, agent_name, inputs, *, dedupe_key=None, source=None, identity=None
+    ):
         self.calls.append((agent_name, inputs))
+        self.identities.append((source, identity))
         # Like the API's unique index: a key seen before resolves to the
         # existing run and is not new to this request.
         is_new = dedupe_key is None or dedupe_key not in self.dedupe_keys
@@ -628,11 +642,35 @@ def client(monkeypatch, authorizer, bugzilla_authorizer, phab_client, db):
         app.dependency_overrides.clear()
 
 
+class _ClosableClient:
+    def __init__(self, *args, **kwargs):
+        self.closed = False
+
+    async def close(self):
+        self.closed = True
+
+
+async def test_app_shares_one_phabricator_client_and_closes_it(monkeypatch):
+    monkeypatch.setattr(main, "init_db", AsyncMock())
+    monkeypatch.setattr(main, "close_db", AsyncMock())
+    monkeypatch.setattr(main, "HackbotClient", _ClosableClient)
+    monkeypatch.setattr(main, "PhabricatorClient", _ClosableClient)
+
+    async with main.lifespan(app) as state:
+        phabricator_client = state["phabricator_client"]
+        request = SimpleNamespace(state=SimpleNamespace(**state))
+        assert webhooks.get_phabricator_client(request) is phabricator_client
+        assert not phabricator_client.closed
+
+    assert phabricator_client.closed
+
+
 _DETECTED = DetectedMention(
     comment="@hackbot please fix",
     revision_id=42,
     bug_id=12345,
     anchor_phid="PHID-XACT-1",
+    author_phid="PHID-USER-1",
 )
 
 
@@ -715,6 +753,12 @@ def test_route_triggers_run(client, phab_client, authorizer, monkeypatch):
         )
     ]
     assert fake_api.dedupe_keys == ["phab-txn:PHID-XACT-1"]
+    assert fake_api.identities == [
+        (
+            Source.phabricator,
+            Identity(provider=IdentityProvider.phabricator, id="PHID-USER-1"),
+        )
+    ]
 
 
 def test_route_keys_retry_same_but_later_submission_differently(client, monkeypatch):
@@ -782,7 +826,7 @@ def test_route_surfaces_trigger_failure(client, monkeypatch):
     )
 
     class _FailingClient:
-        async def trigger_run(self, agent_name, inputs, *, dedupe_key=None):
+        async def trigger_run(self, agent_name, inputs, **kwargs):
             raise RuntimeError("conduit down")
 
     app.dependency_overrides[get_hackbot_client] = lambda: _FailingClient()
@@ -894,6 +938,17 @@ def test_bugzilla_route_triggers_run(client, bugzilla_authorizer):
             },
         )
     ]
+    assert fake_api.identities == [
+        (
+            Source.bugzilla,
+            Identity(
+                provider=IdentityProvider.bugzilla,
+                id="560562",
+                name="Greg Mierzwinski [:sparky]",
+                email="gmierzwinski@mozilla.com",
+            ),
+        )
+    ]
     assert bugzilla_authorizer.checked == ["gmierzwinski@mozilla.com"]
 
 
@@ -935,7 +990,7 @@ def test_bugzilla_route_keys_retry_same_but_later_event_differently(client):
 
 def test_bugzilla_route_surfaces_failed_dispatch(client):
     class _FailingClient:
-        async def trigger_run(self, agent_name, inputs, *, dedupe_key=None):
+        async def trigger_run(self, agent_name, inputs, **kwargs):
             raise RuntimeError("run creation failed")
 
     app.dependency_overrides[get_hackbot_client] = lambda: _FailingClient()
