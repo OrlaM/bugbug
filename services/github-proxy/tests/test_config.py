@@ -1,5 +1,7 @@
 import pytest
 from conftest import STATIC_TOKEN
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from github_proxy.config import Settings
 from pydantic import ValidationError
 
@@ -68,6 +70,30 @@ def test_app_key_must_be_pem():
             app_private_key="not-a-key-placeholder",
         )
     assert "not-a-key-placeholder" not in str(e.value)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [ec.generate_private_key(ec.SECP256R1()), ed25519.Ed25519PrivateKey.generate()],
+    ids=["EC", "Ed25519"],
+)
+def test_app_key_must_be_rsa(key):
+    pem = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode()
+    with pytest.raises(
+        ValidationError, match="GITHUB_PROXY_APP_PRIVATE_KEY must be an RSA private key"
+    ) as error:
+        Settings(
+            token_source="app",
+            app_id=1,
+            app_installation_id=2,
+            app_private_key=pem,
+        )
+    assert "BEGIN PRIVATE KEY" not in str(error.value)
+    assert pem.splitlines()[1] not in str(error.value)
 
 
 @pytest.mark.parametrize(

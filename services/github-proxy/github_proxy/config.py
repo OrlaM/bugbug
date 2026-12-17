@@ -5,6 +5,7 @@ Everything is ``GITHUB_PROXY_*`` except ``PORT``, which Cloud Run sets.
 
 from typing import Annotated, Literal
 
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from pydantic import (
     AliasChoices,
@@ -133,11 +134,13 @@ class Settings(BaseSettings):
         # Fail at startup, not on the first request, if the key is unusable.
         assert self.app_private_key is not None
         try:
-            load_pem_private_key(
+            key = load_pem_private_key(
                 self.app_private_key.get_secret_value().encode(), password=None
             )
         except (ValueError, TypeError) as e:
             raise ValueError("GITHUB_PROXY_APP_PRIVATE_KEY isn't a PEM key") from e
+        if not isinstance(key, RSAPrivateKey):
+            raise ValueError("GITHUB_PROXY_APP_PRIVATE_KEY must be an RSA private key")
         return self
 
     @property
