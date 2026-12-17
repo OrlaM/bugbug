@@ -4,6 +4,7 @@ Exit codes: 0 done (or nothing to do), 1 failed, 3 waiting for infra. A build
 pipeline should treat 3 as "skip the remaining environments", not as a failure.
 """
 
+import io
 import json
 import os
 import sys
@@ -13,7 +14,14 @@ from typing import Annotated, Any
 
 import typer
 
-from hackbot_deploy import build_tokens, deploy, manifest, release, spacelift
+from hackbot_deploy import (
+    build_tokens,
+    deploy,
+    manifest,
+    promotion_request,
+    release,
+    spacelift,
+)
 from hackbot_deploy.gcp import GoogleCloud
 
 EXIT_WAITING_FOR_INFRA = 3
@@ -40,6 +48,22 @@ Name = Annotated[
 ]
 EnvOption = Annotated[Env, typer.Option("--env")]
 DryRun = Annotated[bool, typer.Option("--dry-run")]
+RecordOnly = Annotated[
+    bool,
+    typer.Option(
+        help="Only write the record (after the API's migrations); the Terraform apply that follows puts the images on."
+    ),
+]
+Output = Annotated[
+    Path | None,
+    typer.Option(help="Where to write what happened, as JSON (for later steps)."),
+]
+
+# What a deploy did that the environment's Terraform has to apply. Unchanged
+# included: a retry finds the record already written, and its apply is what
+# the failed build didn't finish. The apply only ever puts on what the
+# records say, so running it again is safe.
+_TO_APPLY = ("deployed", "rolled back", "unchanged")
 
 
 def _actor(cloud: GoogleCloud) -> str:
@@ -51,43 +75,35 @@ def _actor(cloud: GoogleCloud) -> str:
     github = os.environ.get("GITHUB_ACTOR", "")
     if github and not github.startswith("$("):
         return f"github:{github}"
-    if os.environ.get("BUILD_ID"):
-        return f"cloudbuild:{os.environ['BUILD_ID']}"
+    if build_id := os.environ.get("BUILD_ID"):
+        # A build that waited for approval was deployed by whoever approved it.
+        project, location = os.environ.get("PROJECT_ID"), os.environ.get("LOCATION")
+        if project and location:
+            build = cloud.get_build(project, location, build_id)
+            approver = (
+                build.get("approval", {}).get("result", {}).get("approverAccount")
+            )
+            if approver:
+                return approver
+        return f"cloudbuild:{build_id}"
     # Run by hand: whoever is signed in to Google.
     return cloud.identity() or os.environ.get("USER", "unknown")
 
 
-def _report(result: deploy.Result) -> None:
+def _report(result: deploy.Result, output: Path | None = None) -> None:
     shape = f" ({result.config_hash})" if result.config_hash else ""
     print(f"{result.name} in {result.environment}: {result.action}{shape}")
     for container, image in sorted(result.images.items()):
         print(f"  {container}: {image}")
-
-
-# Marks the generated `options:` list of the prod deploy workflow's name input.
-_NAMES_MARKER = "# hackbot-deploy: names"
-
-
-def set_workflow_names(text: str, names: list[str]) -> str:
-    """Replace the options list that follows the marker comment with ``names``."""
-    lines = text.splitlines(keepends=True)
-    try:
-        start = next(i for i, line in enumerate(lines) if _NAMES_MARKER in line) + 1
-    except StopIteration:
-        raise manifest.ManifestError(
-            f"no '{_NAMES_MARKER}' line in the workflow"
-        ) from None
-    if start >= len(lines) or lines[start].strip() != "options:":
-        raise manifest.ManifestError(
-            f"'{_NAMES_MARKER}' must be followed by 'options:'"
-        )
-    indent = lines[start][: len(lines[start]) - len(lines[start].lstrip())] + "  "
-    end = start + 1
-    while end < len(lines) and lines[end].startswith(f"{indent}- "):
-        end += 1
-    return "".join(
-        lines[: start + 1] + [f"{indent}- {name}\n" for name in names] + lines[end:]
-    )
+    if output:
+        summary = {
+            "name": result.name,
+            "environment": result.environment,
+            "action": result.action,
+            "images": result.images,
+            "version": result.record.get("version"),
+        }
+        output.write_text(json.dumps(summary, indent=2) + "\n")
 
 
 def _read_json(path: Path | None) -> Any:
@@ -137,36 +153,6 @@ def manifest_(
         sys.stdout.write(text)
     else:
         Path(output).write_text(text)
-
-
-def deployables(agents_dir: Path, services_dir: Path) -> list[str]:
-    """Every deployable, by its path in the repository.
-
-    Agents with a [deploy] table, then services with their own cloudbuild.yaml.
-    """
-    agents = [
-        f"{deploy.AGENTS}/{name}" for name in sorted(manifest.load_configs(agents_dir))
-    ]
-    services = [
-        f"{deploy.SERVICES}/{path.parent.name}"
-        for path in sorted(services_dir.glob("*/cloudbuild.yaml"))
-    ]
-    return agents + services
-
-
-@app.command()
-def workflow_names(
-    workflow: Path,
-    agents_dir: AgentsDir = Path("agents"),
-    services_dir: ServicesDir = Path("services"),
-) -> None:
-    """Fill a workflow's name choices: all, then every deployable agent and service."""
-    names = [release.ALL, *deployables(agents_dir, services_dir)]
-    text = workflow.read_text()
-    updated = set_workflow_names(text, names)
-    if updated != text:
-        workflow.write_text(updated)
-        print(f"{workflow}: updated the deployable names", file=sys.stderr)
 
 
 @app.command()
@@ -226,16 +212,21 @@ def wait_turn(
     timeout: Annotated[
         int, typer.Option(help="Seconds to wait before failing.")
     ] = 3600,
+    tag: Annotated[
+        str | None,
+        typer.Option(help="Take turns with every build with this tag instead."),
+    ] = None,
 ) -> None:
-    """Wait until no older build of this build's trigger is still running."""
+    """Wait until no older build of this build's trigger (or tag) is still running."""
     deploy.wait_for_older_builds(
         GoogleCloud(),
         project,
         location,
         build_id,
+        tag=tag,
         timeout_seconds=timeout,
         on_wait=lambda older: print(
-            f"waiting for older builds of this trigger: {', '.join(older)}",
+            f"waiting for older builds: {', '.join(older)}",
             file=sys.stderr,
         ),
     )
@@ -372,17 +363,56 @@ def release_(
         raise typer.Exit(1)
 
 
+@app.command("request-promotions")
+def request_promotions(
+    plan: Annotated[Path, typer.Option(help="The release plan: what was released.")],
+    topic: Annotated[
+        str, typer.Option(help="Prod's promotions topic; empty: skip.")
+    ] = "",
+    revision: Annotated[
+        str, typer.Option(help="The commit the release was built from.")
+    ] = "",
+) -> None:
+    """Ask prod to promote what a stage release released (promotion_request.py)."""
+    if not topic:
+        print("The trigger passes no promotions topic; prod isn't asked to follow.")
+        return
+    names = [
+        release.Planned.parse(line).name
+        for line in plan.read_text().splitlines()
+        if line.strip()
+    ]
+    if not names:
+        print("Nothing was released; nothing to promote.")
+        return
+    import google.auth
+    from google.auth.transport.requests import AuthorizedSession
+
+    credentials, _ = google.auth.default(
+        scopes=["https://www.googleapis.com/auth/pubsub"]
+    )
+    promotion_request.request(
+        AuthorizedSession(credentials).post, topic, names, revision
+    )
+    for name in names:
+        print(f"Asked prod to promote {name} ({revision[:12]})")
+
+
 @app.command("spacelift-apply")
 def spacelift_apply(
-    stack: Annotated[
-        str, typer.Option(help="The environment's Spacelift stack; empty: skip.")
-    ] = "",
+    stack: Annotated[str, typer.Option(help="The environment's Spacelift stack.")] = "",
     api_key_id: Annotated[
-        str, typer.Option(help="The Spacelift API key to log in with; empty: skip.")
+        str, typer.Option(help="The Spacelift API key to log in with.")
     ] = "",
     plan: Annotated[
         Path | None,
         typer.Option(help="The release plan; nothing is applied if it's empty."),
+    ] = None,
+    result: Annotated[
+        Path | None,
+        typer.Option(
+            help="What a promote or rollback wrote with --output; nothing is applied if it was superseded."
+        ),
     ] = None,
     timeout: Annotated[
         int, typer.Option(help="Seconds to wait for the run before failing.")
@@ -392,11 +422,10 @@ def spacelift_apply(
     if plan is not None and not plan.read_text().strip():
         print("Nothing was released; nothing to apply.")
         return
-    target = spacelift.target(stack, api_key_id)
-    if target is None:
-        print("The trigger passes no Spacelift stack yet; skipping.")
+    if result is not None and json.loads(result.read_text())["action"] not in _TO_APPLY:
+        print("Nothing was recorded; nothing to apply.")
         return
-    spacelift.apply(target, timeout_seconds=timeout)
+    spacelift.apply(spacelift.target(stack, api_key_id), timeout_seconds=timeout)
 
 
 @app.command("deploy")
@@ -448,57 +477,36 @@ def deploy_(
 
 
 @app.command()
-def rollback(name: Name, env: EnvOption, dry_run: DryRun = False) -> None:
+def rollback(
+    name: Name,
+    env: EnvOption,
+    dry_run: DryRun = False,
+    record_only: RecordOnly = False,
+    output: Output = None,
+    request: Annotated[
+        str | None,
+        typer.Option(
+            help="What asked for the rollback: roll back at most once per request."
+        ),
+    ] = None,
+) -> None:
     """Roll back to the deployment before the current one.
 
     Takes no images: a rollback only steps back through the recorded history.
     """
-    kind, short = deploy.split_id(name)
-    roll_back = (
-        deploy.deploy_service if kind == deploy.SERVICES else deploy.deploy_agent
-    )
     cloud = GoogleCloud()
     _report(
-        roll_back(
+        deploy.rollback(
             cloud,
-            short,
+            name,
             deploy.ENVIRONMENTS[env],
-            rollback=True,
+            request=request or None,
             dry_run=dry_run,
+            record_only=record_only,
             actor=_actor(cloud),
-        )
+        ),
+        output,
     )
-
-
-@app.command()
-def promotions(
-    names: Annotated[
-        list[str], typer.Argument(help="agents/<name>, services/<name>, or all.")
-    ],
-    source: Annotated[Env, typer.Option("--from")],
-    target: Annotated[Env, typer.Option("--to")],
-    output: Annotated[Path, typer.Option(help="Where to write the JSON.")],
-    agents_dir: AgentsDir = Path("agents"),
-    services_dir: ServicesDir = Path("services"),
-) -> None:
-    """Write a JSON list of what promoting would put on: one entry per name that differs.
-
-    all means every deployable agent and service. An empty list: nothing to
-    promote.
-    """
-    if names == [release.ALL]:
-        names = deployables(agents_dir, services_dir)
-    cloud = GoogleCloud()
-    planned = [
-        p
-        for name in names
-        if (
-            p := deploy.promotion(
-                cloud, name, deploy.ENVIRONMENTS[source], deploy.ENVIRONMENTS[target]
-            )
-        )
-    ]
-    output.write_text(json.dumps(planned, indent=2) + "\n")
 
 
 @app.command()
@@ -506,27 +514,30 @@ def promote(
     name: Name,
     source: Annotated[Env, typer.Option("--from")],
     target: Annotated[Env, typer.Option("--to")],
-    expect: Annotated[
-        Path | None,
+    revision: Annotated[
+        str | None,
         typer.Option(
-            help="JSON from promotion: deploy only if the source still runs its images."
+            help="Deploy only if the source still runs what this commit released."
         ),
     ] = None,
     dry_run: DryRun = False,
+    record_only: RecordOnly = False,
+    output: Output = None,
 ) -> None:
     """Deploy the images one environment runs to another."""
     cloud = GoogleCloud()
-    expected = _read_json(expect)
     _report(
         deploy.promote(
             cloud,
             name,
             deploy.ENVIRONMENTS[source],
             deploy.ENVIRONMENTS[target],
-            expect=expected["images"] if expected else None,
+            revision=revision,
             dry_run=dry_run,
+            record_only=record_only,
             actor=_actor(cloud),
-        )
+        ),
+        output,
     )
 
 
@@ -535,6 +546,10 @@ def main(argv: list[str] | None = None) -> int:
 
     Typer exits by itself on success and on usage errors (exit 2).
     """
+    # Line by line, as in a terminal: in a build, stdout would otherwise come
+    # out at exit, after any error on stderr.
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(line_buffering=True)
     try:
         app(args=argv, prog_name="hackbot-deploy")
     except deploy.WaitingForInfra as exc:

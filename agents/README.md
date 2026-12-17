@@ -88,6 +88,9 @@ the repo's root `docker-compose.yml`, so running it is three steps:
    BUG_ID=1234567 docker compose up bug-fix-agent --build
    ```
 
+   On Linux, run `mkdir -p ~/hackbot/artifacts` before your first run. Otherwise
+   Docker creates it as root and the agent can't write its results there.
+
    Here `bug-fix-agent` is the service name defined in the agent's `compose.yml` —
    use that agent's own service name when you run a different one. Compose builds and
    runs the agent against that bug. The run's `summary.json`, logs, attachments, and
@@ -106,6 +109,9 @@ Think of `hackbot.toml` as your request to the platform: "please have these read
 Everything is optional — only list what you actually use.
 
 ```toml
+[[llm_provider]]                        # model credentials to set up; Anthropic if none are listed
+name = "openai"
+
 [source]                                # the platform shallow-clones and refreshes this for you
 repo_url = "https://github.com/mozilla-firefox/firefox.git"
 

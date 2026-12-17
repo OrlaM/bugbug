@@ -16,6 +16,7 @@ from langchain.agents.middleware import TodoListMiddleware
 from langchain.agents.structured_output import ProviderStrategy, ToolStrategy
 from langchain.chat_models import BaseChatModel, init_chat_model
 from langchain.messages import HumanMessage
+from langchain_core.exceptions import ContextOverflowError
 from langgraph.errors import GraphRecursionError
 from unidiff import PatchSet
 
@@ -23,7 +24,6 @@ from bugbug.tools.base import GenerativeModelTool
 from bugbug.tools.code_review.data_types import (
     AgentResponse,
     CodeReviewToolResponse,
-    GeneratedReviewComment,
     PatchScopeResponse,
     Skill,
 )
@@ -57,12 +57,8 @@ from bugbug.tools.code_review.utils import (
     convert_generated_comments_to_inline,
     format_patch_set,
 )
-from bugbug.tools.core.data_types import CommentCategory, CommentSeverity
-from bugbug.tools.core.exceptions import (
-    LargeDiffError,
-    RecursionLimitError,
-)
-from bugbug.tools.core.llms import DEFAULT_ANTHROPIC_MODEL, get_tokenizer
+from bugbug.tools.core.exceptions import RecursionLimitError
+from bugbug.tools.core.llms import DEFAULT_ANTHROPIC_MODEL
 from bugbug.tools.core.platforms.base import Patch
 
 logger = getLogger(__name__)
@@ -95,9 +91,6 @@ class CodeReviewTool(GenerativeModelTool):
 
         self.target_software = target_software
 
-        self._tokenizer = get_tokenizer(
-            llm.model_name if hasattr(llm, "model_name") else ""
-        )
         self.is_experiment_env = os.getenv("EXPERIMENT_ENV", "no").lower() in (
             "1",
             "yes",
@@ -212,9 +205,6 @@ class CodeReviewTool(GenerativeModelTool):
 
         return cls(**kwargs)
 
-    def count_tokens(self, text):
-        return len(self._tokenizer.encode(text))
-
     async def generate_initial_prompt(
         self,
         patch: Patch,
@@ -298,12 +288,10 @@ class CodeReviewTool(GenerativeModelTool):
             raise RecursionLimitError("The model could not complete the review") from e
         return result
 
-    async def assess_patch_scope(
-        self, patch: Patch, patch_summary: str
-    ) -> list[GeneratedReviewComment]:
+    async def assess_patch_scope(self, patch: Patch, patch_summary: str) -> str:
         """Run a separate pass that suggests splitting an overly large/unfocused patch.
 
-        Returns at most one comment. Empty when no split is warranted.
+        Returns an empty string when no split is warranted.
         """
         prompt = PATCH_SCOPE_PROMPT.format(
             target_software=self.target_software,
@@ -313,13 +301,18 @@ class CodeReviewTool(GenerativeModelTool):
         result = await self.scope_agent.ainvoke(
             {"messages": [HumanMessage(prompt)]}, config={"recursion_limit": 100}
         )
-        return result["structured_response"].comments[:1]
+        return result["structured_response"].split_suggestion.strip()
 
     async def run(self, patch: Patch) -> CodeReviewToolResponse:
-        await patch.load()
-        if self.count_tokens(patch.raw_diff) > 21000:
-            raise LargeDiffError("The diff is too large")
+        try:
+            return await self._run(patch)
+        except ContextOverflowError as e:
+            raise ContextOverflowError(
+                "The review exceeded the model's context window."
+            ) from e
 
+    async def _run(self, patch: Patch) -> CodeReviewToolResponse:
+        await patch.load()
         patch_summary = self.patch_summarizer.run(patch)
         stack = await load_patch_stack(patch)
 
@@ -332,29 +325,27 @@ class CodeReviewTool(GenerativeModelTool):
 
         filtered_suggestions = self.suggestion_filterer.run(unfiltered_suggestions)
 
-        # The patch-scope suggestion is a deliberate, meta-level comment, so it
-        # bypasses the suggestion filterer, is always sorted last, and always
-        # has a fixed `minor` severity regardless of what the model chose.
-        scope_suggestions = await self.assess_patch_scope(patch, patch_summary)
-        for offset, suggestion in enumerate(scope_suggestions):
-            suggestion.order = len(filtered_suggestions) + offset + 1
-            suggestion.severity = CommentSeverity.MINOR
-            suggestion.category = CommentCategory.SCOPE
-
         inline_comments = list(
-            convert_generated_comments_to_inline(
-                filtered_suggestions + scope_suggestions, patch.patch_set
-            )
+            convert_generated_comments_to_inline(filtered_suggestions, patch.patch_set)
+        )
+
+        # The patch-scope suggestion is about the patch as a whole rather than a
+        # specific line, so it is part of the general comment.
+        split_suggestion = await self.assess_patch_scope(patch, patch_summary)
+        general_comment = "\n\n".join(
+            part
+            for part in (agent_response.general_comment.strip(), split_suggestion)
+            if part
         )
 
         return CodeReviewToolResponse(
             review_comments=inline_comments,
             patch_summary=patch_summary,
-            general_comment=agent_response.general_comment,
+            general_comment=general_comment,
             details={
                 "model": self._agent_model_name,
                 "num_unfiltered_suggestions": len(unfiltered_suggestions),
-                "num_scope_suggestions": len(scope_suggestions),
+                "split_suggested": bool(split_suggestion),
                 "external_content": external_content_manifest,
             },
         )
