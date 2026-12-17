@@ -68,6 +68,125 @@ async def test_token_is_cached(github, clock, private_key_pem):
     assert github.minted == 1
 
 
+@pytest.mark.parametrize(
+    "method,path,body",
+    [
+        ("GET", "/api/v3/repos/mozilla-mobile/firefox-ios/issues", None),
+        ("HEAD", "/raw/mozilla-mobile/firefox-ios/main/README.md", None),
+        ("POST", "/api/graphql", {"query": "{ viewer { login } }"}),
+    ],
+)
+def test_private_repo_blocks_cached_reads(
+    make_client, github, clock, app_settings, method, path, body
+):
+    repo = {
+        "full_name": app_settings.repos[0],
+        "private": False,
+        "visibility": "public",
+    }
+    github.mint_with(clock, repositories=[repo])
+    github.route("GET", "api.github.com", "/rate_limit", httpx.Response(200, json={}))
+    client = make_client(app_settings)
+    assert client.get("/api/v3/rate_limit").status_code == 200
+    assert client.get("/api/v3/rate_limit").status_code == 200
+    repo.update(private=True, visibility="private")
+    github.requests.clear()
+
+    assert client.request(method, path, json=body).status_code == 503
+    assert [(r.method, r.url.path) for r in github.requests] == [
+        ("GET", "/installation/repositories"),
+        ("DELETE", "/installation/token"),
+    ]
+    for request in github.requests:
+        assert request.headers["authorization"] == f"Bearer {MINTED_TOKEN}-1"
+    repo.update(private=False, visibility="public")
+    assert client.get("/api/v3/rate_limit").status_code == 200
+    assert github.minted == 2
+
+
+async def test_cached_token_checks_all_pages(github, clock, private_key_pem):
+    github.mint_with(clock)
+    provider = make_provider(
+        github, clock, private_key_pem, repos=[f"repo-{i}" for i in range(101)]
+    )
+    token = await provider.get_token()
+    assert await provider.get_token() == token
+    github.repositories[-1]["visibility"] = "internal"
+    with pytest.raises(TokenError, match="aren't public"):
+        await provider.get_token()
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(403),
+        httpx.Response(200, content=b"not json"),
+        httpx.Response(200, json={"total_count": 1, "repositories": []}),
+        httpx.Response(200, json={"total_count": 1, "repositories": [None]}),
+        httpx.Response(
+            200,
+            json={
+                "total_count": 1,
+                "repositories": [
+                    {"full_name": "mozilla-mobile/firefox-ios", "private": False}
+                ],
+            },
+        ),
+    ],
+)
+async def test_cached_token_requires_confirmed_visibility(
+    github, clock, private_key_pem, response
+):
+    github.mint_with(clock)
+    provider = make_provider(github, clock, private_key_pem)
+    await provider.get_token()
+    github.route("GET", "api.github.com", "/installation/repositories", response)
+    with pytest.raises(TokenError):
+        await provider.get_token()
+
+
+async def test_visibility_timeout_blocks_read(github, clock, private_key_pem):
+    def timeout(request):
+        raise httpx.ReadTimeout("timeout")
+
+    github.mint_with(clock)
+    provider = make_provider(github, clock, private_key_pem)
+    await provider.get_token()
+    github.route("GET", "api.github.com", "/installation/repositories", timeout)
+    with pytest.raises(TokenError):
+        await provider.get_token()
+
+
+async def test_visibility_401_forces_remint(github, clock, private_key_pem):
+    github.mint_with(clock)
+    provider = make_provider(github, clock, private_key_pem)
+    token = await provider.get_token()
+    github.route(
+        "GET", "api.github.com", "/installation/repositories", httpx.Response(401)
+    )
+    with pytest.raises(TokenError, match="401"):
+        await provider.get_token()
+    assert await provider.get_token() != token
+
+
+async def test_invalidation_during_visibility_check_blocks_read(
+    github, clock, private_key_pem
+):
+    github.mint_with(clock)
+    provider = make_provider(github, clock, private_key_pem)
+    token = await provider.get_token()
+
+    def invalidate(request):
+        provider.invalidate(token)
+        return httpx.Response(
+            200, json={"total_count": 1, "repositories": github.repositories}
+        )
+
+    github.route("GET", "api.github.com", "/installation/repositories", invalidate)
+    with pytest.raises(TokenError, match="invalidated"):
+        await provider.get_token()
+
+
 async def test_token_is_refreshed_before_it_expires(github, clock, private_key_pem):
     github.mint_with(clock, lifetime=3600)
     provider = make_provider(github, clock, private_key_pem, refresh_margin_seconds=300)
@@ -214,10 +333,15 @@ def test_proxy_uses_minted_token(make_client, github, clock, app_settings):
     client = make_client(app_settings)
     client.get("/api/v3/repos/o/r")
     client.get("/api/v3/repos/o/r")
+    assert [r.url.path for r in github.upstream()] == [
+        "/repos/o/r",
+        "/installation/repositories",
+        "/repos/o/r",
+    ]
     upstream = github.upstream()
     assert [r.headers["authorization"] for r in upstream] == [
         f"Bearer {MINTED_TOKEN}-1"
-    ] * 2
+    ] * 3
     assert github.minted == 1
 
 

@@ -83,6 +83,7 @@ class AppTokenProvider:
         self._private_key = private_key
         self._owner = owner
         self._repos = repos
+        self._repo_names = {f"{owner}/{name}".lower() for name in repos}
         self._client = client
         self._refresh_margin = refresh_margin_seconds
         self._clock = clock
@@ -91,15 +92,60 @@ class AppTokenProvider:
         self._lock = asyncio.Lock()
 
     async def get_token(self) -> str:
-        if self._fresh():
-            assert self._token is not None
-            return self._token
         async with self._lock:
-            # Another request may have minted one while this one waited.
             if not self._fresh():
                 self._token, self._expires_at = await self._mint()
-            assert self._token is not None
-            return self._token
+                return self._token
+            token = self._token
+        assert token is not None
+
+        # Cache the token, never the visibility decision. A single read (e.g.
+        # GraphQL) can reach any repository covered by the token.
+        repositories = await self._current_repositories(token)
+        try:
+            self._check_repositories(repositories)
+        except TokenError:
+            self.invalidate(token)
+            await self._revoke(token)
+            raise
+        if token != self._token:
+            raise TokenError("token invalidated while checking repositories")
+        return token
+
+    async def _current_repositories(self, token: str) -> list[dict]:
+        # Bound pagination by the configured grant, never a returned URL or count.
+        repositories = []
+        expected = len(self._repo_names)
+        for offset in range(0, expected, 100):
+            try:
+                response = await self._client.get(
+                    f"{self._api_url}/installation/repositories",
+                    params={"per_page": 100, "page": offset // 100 + 1},
+                    headers={
+                        **GITHUB_HEADERS,
+                        "Authorization": f"Bearer {token}",
+                        "Cache-Control": "no-cache",
+                    },
+                )
+                if response.status_code == 401:
+                    self.invalidate(token)
+                if response.status_code != 200:
+                    raise TokenError(
+                        f"checking repositories failed: GitHub returned {response.status_code}"
+                    )
+                body = response.json()
+            except (httpx.HTTPError, ValueError) as e:
+                raise TokenError(
+                    f"checking repositories failed: {type(e).__name__}"
+                ) from None
+            if (
+                not isinstance(body, dict)
+                or body.get("total_count") != expected
+                or not isinstance(body.get("repositories"), list)
+            ):
+                raise TokenError("unexpected repository list from GitHub")
+            repositories.extend(body["repositories"])
+        return repositories
 
     def invalidate(self, token: str) -> None:
         if token == self._token:
@@ -206,13 +252,7 @@ class AppTokenProvider:
         )
 
     def _check_grant(self, body: dict) -> None:
-        """Refuse a token that reaches further than asked, or reaches a private repo.
-
-        GitHub only says whether a repository is public with a token that can
-        see it, and an unauthenticated check would share the 60-an-hour limit
-        with every other client behind the same egress address. So the check is
-        on what the mint returns, before the token is ever used.
-        """
+        """Check the initial permissions and visibility before the first read."""
         if body.get("repository_selection") != "selected":
             raise TokenError("refusing a token that isn't limited to selected repos")
 
@@ -228,22 +268,26 @@ class AppTokenProvider:
                 f"refusing a token with more than read-only permissions: {sorted(extra)}"
             )
 
-        wanted = {f"{self._owner}/{name}".lower() for name in self._repos}
-        granted = body.get("repositories") or []
+        self._check_repositories(body.get("repositories"))
+
+    def _check_repositories(self, granted: object) -> None:
+        if not isinstance(granted, list) or not all(
+            isinstance(repo, dict) for repo in granted
+        ):
+            raise TokenError("invalid repository list from GitHub")
         names = {str(repo.get("full_name", "")).lower() for repo in granted}
-        if names != wanted:
+        if names != self._repo_names or len(granted) != len(names):
             raise TokenError(
                 "refusing a token whose repositories don't match the configured ones"
             )
         not_public = sorted(
             str(repo.get("full_name"))
             for repo in granted
-            if repo.get("private") is not False
-            or repo.get("visibility", "public") != "public"
+            if repo.get("private") is not False or repo.get("visibility") != "public"
         )
         if not_public:
             raise TokenError(
-                f"refusing to mint for repositories that aren't public: {not_public}"
+                f"refusing a token for repositories that aren't public: {not_public}"
             )
 
     async def _revoke(self, token: str) -> None:

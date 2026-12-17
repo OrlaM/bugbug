@@ -46,6 +46,7 @@ class FakeGitHub:
             tuple[str, str, str], Callable[[httpx.Request], httpx.Response]
         ] = {}
         self.minted = 0
+        self.repositories: list[dict] = []
 
     def route(self, method: str, host: str, path: str, response) -> None:
         self.routes[(method, host, path)] = (
@@ -96,6 +97,18 @@ class FakeGitHub:
             self.minted += 1
             expires = datetime.fromtimestamp(clock() + lifetime, tz=UTC)
             body = json.loads(request.content)
+            self.repositories = (
+                repositories
+                if repositories is not None
+                else [
+                    {
+                        "full_name": f"mozilla-mobile/{name}",
+                        "private": False,
+                        "visibility": "public",
+                    }
+                    for name in body["repositories"]
+                ]
+            )
             return httpx.Response(
                 201,
                 json={
@@ -105,19 +118,24 @@ class FakeGitHub:
                     if permissions is not None
                     else body["permissions"],
                     "repository_selection": selection,
-                    "repositories": repositories
-                    if repositories is not None
-                    else [
-                        {
-                            "full_name": f"mozilla-mobile/{name}",
-                            "private": False,
-                            "visibility": "public",
-                        }
-                        for name in body["repositories"]
-                    ],
+                    "repositories": self.repositories,
                 },
             )
 
+        def list_repositories(request: httpx.Request) -> httpx.Response:
+            page = int(request.url.params.get("page", 1))
+            size = min(int(request.url.params.get("per_page", 30)), 100)
+            return httpx.Response(
+                200,
+                json={
+                    "total_count": len(self.repositories),
+                    "repositories": self.repositories[(page - 1) * size : page * size],
+                },
+            )
+
+        self.route(
+            "GET", "api.github.com", "/installation/repositories", list_repositories
+        )
         self.route(
             "POST",
             "api.github.com",
